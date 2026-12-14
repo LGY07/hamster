@@ -28,6 +28,9 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        # checkout runs git init before fetch; match this repository's object format.
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           fetch-depth: 0
       - name: Commit version
@@ -124,6 +127,9 @@ jobs:
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
+        # checkout runs git init before fetch; match this repository's object format.
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           fetch-depth: 0
       - name: Commit version
