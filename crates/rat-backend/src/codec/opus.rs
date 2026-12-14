@@ -72,7 +72,11 @@ impl AudioEncoder for OpusEncoder {
 
     /// Input is interleaved S16LE, exactly 2.5, 5, 10, 20, 40 or 60 ms.
     /// No partial frames are buffered and no resampling is performed.
-    fn encode(&mut self, timestamp_us: u64, pcm_s16le: &[u8]) -> Result<Vec<MediaPacket>> {
+    fn encode(
+        &mut self,
+        timestamp_us: u64,
+        pcm_s16le: &[u8],
+    ) -> Result<rat_core::codec::MediaPackets> {
         let alignment = usize::from(self.format.channels) * 2;
         let frame_samples = pcm_s16le.len() / alignment;
         if !pcm_s16le.len().is_multiple_of(alignment)
@@ -96,7 +100,7 @@ impl AudioEncoder for OpusEncoder {
             .encode(&self.samples, &mut data)
             .map_err(backend_error)?;
         data.truncate(length);
-        Ok(vec![MediaPacket {
+        Ok(rat_core::codec::media_packets![MediaPacket {
             track: self.track,
             timestamp_us,
             keyframe: false,

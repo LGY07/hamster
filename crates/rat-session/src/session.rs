@@ -61,6 +61,7 @@ pub struct MissingBackend;
 /// ```
 pub struct SessionBuilder<V = MissingBackend, A = MissingBackend, S = MissingBackend> {
     config: Config,
+    stream: transport::StreamConfig,
     video: V,
     audio: A,
     security: S,
@@ -69,16 +70,30 @@ impl SessionBuilder {
     pub fn new(config: Config) -> Self {
         Self {
             config,
+            stream: Default::default(),
             video: MissingBackend,
             audio: MissingBackend,
             security: MissingBackend,
         }
     }
 }
+impl<V, A, S> SessionBuilder<V, A, S> {
+    /// Select both directions for this session; validated by the host.
+    pub fn transport_config(mut self, config: TransportConfig) -> Self {
+        self.stream.transport = config;
+        self
+    }
+    /// Legacy local settings. Prefer transport_config for session policy.
+    pub fn stream_config(mut self, stream: transport::StreamConfig) -> Self {
+        self.stream = stream;
+        self
+    }
+}
 impl<A, S> SessionBuilder<MissingBackend, A, S> {
     pub fn video<V: VideoCodecBackend>(self, video: V) -> SessionBuilder<V, A, S> {
         SessionBuilder {
             config: self.config,
+            stream: self.stream,
             video,
             audio: self.audio,
             security: self.security,
@@ -89,6 +104,7 @@ impl<V, S> SessionBuilder<V, MissingBackend, S> {
     pub fn audio<A: AudioCodecBackend>(self, audio: A) -> SessionBuilder<V, A, S> {
         SessionBuilder {
             config: self.config,
+            stream: self.stream,
             video: self.video,
             audio,
             security: self.security,
@@ -99,6 +115,7 @@ impl<V, A> SessionBuilder<V, A, MissingBackend> {
     pub fn security<S: Security>(self, security: S) -> SessionBuilder<V, A, S> {
         SessionBuilder {
             config: self.config,
+            stream: self.stream,
             video: self.video,
             audio: self.audio,
             security,
@@ -110,6 +127,7 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> SessionBuilder<V, 
     pub fn build(self) -> Result<PreparedSession<V, A, S>> {
         use crate::codec::{AudioDecoder, AudioEncoder, VideoDecoder, VideoEncoder};
         self.config.validate()?;
+        self.stream.validate()?;
         if !V::supports(self.config.video.codec) {
             return Err(Error::Config(
                 "video codec does not match selected backend".into(),
@@ -136,6 +154,7 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> SessionBuilder<V, 
         }
         Ok(PreparedSession {
             config: self.config,
+            stream: self.stream,
             video: self.video,
             audio: self.audio,
             security: self.security,
@@ -154,6 +173,7 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> SessionBuilder<V, 
 /// Validated configuration plus concrete backend choices. Fields cannot be changed after validation.
 pub struct PreparedSession<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> {
     config: Config,
+    stream: transport::StreamConfig,
     video: V,
     audio: A,
     security: S,
@@ -163,8 +183,9 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> PreparedSession<V,
         &self.config
     }
     pub async fn connect<U: UdpSocket>(self, peer: SocketAddr) -> Result<Session<V, A, S, U>> {
-        let offer = self.config.offer(vec![self.config.video.codec])?;
-        Session::connect(
+        let mut offer = self.config.offer(vec![self.config.video.codec])?;
+        offer.transport = self.stream.transport;
+        let session = Session::connect(
             self.config.bind,
             peer,
             self.video,
@@ -172,7 +193,8 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> PreparedSession<V,
             &self.security,
             offer,
         )
-        .await
+        .await?;
+        Ok(session)
     }
     /// Select once from authenticated host capabilities before constructing codecs or sending Ready.
     /// The selector may reduce requested permissions but cannot change encryption or add permissions.
@@ -192,7 +214,8 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> PreparedSession<V,
         prepare: impl FnOnce(&Negotiated) -> Result<()>,
     ) -> Result<Session<V, A, S, U>> {
         let local = capabilities::<V, A, S>(self.config.permissions)?;
-        let offer = self.config.offer(local.video_codecs.clone())?;
+        let mut offer = self.config.offer(local.video_codecs.clone())?;
+        offer.transport = self.stream.transport;
         let (io, codecs) = SessionIo::connect_with_selection(
             self.config.bind,
             peer,
@@ -224,12 +247,14 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> PreparedSession<V,
             security: self.security,
             capabilities,
             policies: Vec::new(),
+            stream: self.stream,
         })
     }
 }
 /// A bound endpoint retaining the same video, audio and security types as its future session.
 pub struct SessionListener<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket> {
     listener: Listener<U>,
+    stream: transport::StreamConfig,
     video: V,
     audio: A,
     security: S,
@@ -249,7 +274,7 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
         &self.security
     }
     pub async fn accept(self, timeout: Duration) -> Result<Session<V, A, S, U>> {
-        Session::accept(
+        let mut session = Session::accept(
             self.listener,
             self.video,
             self.audio,
@@ -258,7 +283,14 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
             &self.policies,
             timeout,
         )
-        .await
+        .await?;
+        self.stream.apply(&mut session.io.transport);
+        session.io.transport.apply_negotiated(
+            session.io.negotiated.transport,
+            Role::Host,
+            session.io.negotiated.video.bitrate_kbps,
+        )?;
+        Ok(session)
     }
     /// Prepare application resources for the selected format before sending Ready.
     /// Failure rejects the selection; dropping this future drops prepared resources.
@@ -267,7 +299,7 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
         timeout: Duration,
         initialize: impl FnOnce(Negotiated) -> F,
     ) -> Result<(Session<V, A, S, U>, M)> {
-        let (io, (codecs, resources)) = SessionIo::accept_with_tokens(
+        let (mut io, (codecs, resources)) = SessionIo::accept_with_tokens(
             self.listener,
             &self.security,
             self.capabilities,
@@ -283,6 +315,12 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
             },
         )
         .await?;
+        self.stream.apply(&mut io.transport);
+        io.transport.apply_negotiated(
+            io.negotiated.transport,
+            Role::Host,
+            io.negotiated.video.bitrate_kbps,
+        )?;
         Ok((Session { io, codecs }, resources))
     }
 }
@@ -346,6 +384,9 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket> Sess
         self.io.stats()
     }
     /// Enable the CDG UDP pacing adaptation. Continue polling while media is sent.
+    pub fn stream_config(&self) -> transport::StreamConfig {
+        self.io.stream_config()
+    }
     pub fn enable_cdg(&mut self, config: crate::congestion::CdgConfig) -> Result<()> {
         self.io.enable_cdg(config)
     }
@@ -356,6 +397,10 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket> Sess
     /// Estimated age and clock uncertainty of a timestamp in the peer transport clock.
     pub fn peer_timestamp_age(&self, timestamp_us: u64) -> Option<(u64, u64)> {
         self.io.peer_timestamp_age(timestamp_us)
+    }
+    /// Input messages awaiting reliable acceptance, separate from USB backlog.
+    pub fn pending_inputs(&self) -> usize {
+        self.io.pending_inputs()
     }
     /// Reliable controls waiting for ACKs. Poll continuously to drive their delivery.
     pub fn pending_controls(&self) -> usize {
@@ -491,6 +536,11 @@ impl<S: Security, U: UdpSocket> SessionIo<S, U> {
             .send_control(transport::encode(&WireMessage::Selection(offer.clone()))?)
             .await?;
         let selected = Negotiated::from(&offer);
+        transport.apply_negotiated(
+            selected.transport,
+            Role::Controller,
+            selected.video.bitrate_kbps,
+        )?;
         let codecs = match initialize(&selected) {
             Ok(codecs) => codecs,
             Err(error) => {
@@ -560,6 +610,11 @@ impl<S: Security, U: UdpSocket> SessionIo<S, U> {
                 return Err(Error::Authentication);
             }
             let selected = capabilities.select(&controller)?;
+            transport.apply_negotiated(
+                selected.transport,
+                Role::Host,
+                selected.video.bitrate_kbps,
+            )?;
             let codecs = initialize(&selected).await?;
             Ok((selected, codecs))
         }
@@ -615,6 +670,9 @@ impl<S: Security, U: UdpSocket> SessionIo<S, U> {
     pub fn stats(&self) -> Stats {
         self.transport.stats()
     }
+    pub fn stream_config(&self) -> transport::StreamConfig {
+        self.transport.stream_config()
+    }
     /// Explicitly opt in; the negotiated bitrate remains the application ceiling.
     pub fn enable_cdg(&mut self, config: crate::congestion::CdgConfig) -> Result<()> {
         self.transport.enable_cdg(config)
@@ -625,8 +683,11 @@ impl<S: Security, U: UdpSocket> SessionIo<S, U> {
     pub fn peer_timestamp_age(&self, timestamp_us: u64) -> Option<(u64, u64)> {
         self.transport.peer_timestamp_age(timestamp_us)
     }
-    /// Reliable controls waiting for acknowledgment, including controls not yet transmitted.
-    /// Poll the session to process ACKs; producers can use this to bound input latency.
+    /// Input messages awaiting reliable acceptance, separate from USB backlog.
+    pub fn pending_inputs(&self) -> usize {
+        self.transport.pending_inputs()
+    }
+    /// Reliable controls waiting for ACKs. Poll continuously to drive their delivery.
     pub fn pending_controls(&self) -> usize {
         self.transport.pending_controls()
     }

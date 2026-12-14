@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn request() -> Offer {
     Offer {
         version: VERSION,
+        transport: Default::default(),
         encryption: Encryption::Chacha20Poly1305,
         video_codecs: vec![VideoCodec::Hevc],
         video: VideoFormat {
@@ -27,6 +28,7 @@ fn request() -> Offer {
 fn available() -> Capabilities {
     Capabilities {
         version: VERSION,
+        transport: Default::default(),
         video_codecs: vec![VideoCodec::Hevc],
         audio_codecs: vec![AudioCodec::PcmS16Le],
         encryption_modes: vec![Encryption::Chacha20Poly1305],
@@ -448,7 +450,10 @@ fn handshake_wire_vectors_match_protocol_document() {
     offer.audio.channels = 1;
     offer.permissions = Permissions::default();
     let bytes = [
-        2, 1, 0, 1, 0, 0, 2, 2, 1, 64, 0, 0xc0, 0x3e, 1, 0, 0, 0, 0, 0, 0, 0,
+        2, 1, 0, 1, 0, 0, 2, 2, 1, 64, 0, 192, 62, 1, 0, 0, 0, 0, 0, 0, 0, 150, 1, 1, 0, 20, 10, 2,
+        244, 3, 0, 0, 0, 0, 0, 0, 50, 64, 205, 59, 127, 102, 158, 160, 230, 63, 0, 0, 0, 0, 0, 0,
+        224, 63, 100, 1, 5, 232, 7, 150, 1, 0, 0, 20, 10, 2, 244, 3, 0, 0, 0, 0, 0, 0, 50, 64, 205,
+        59, 127, 102, 158, 160, 230, 63, 0, 0, 0, 0, 0, 0, 224, 63, 100, 1, 5, 232, 7,
     ];
     assert_eq!(
         transport::encode(&WireMessage::Selection(offer))
@@ -564,4 +569,76 @@ fn borrowed_capabilities_preserve_wire_layout_and_token_scope() {
     };
     assert_eq!(decoded.input, Permissions::default());
     assert_eq!(decoded.video_codecs, available().video_codecs);
+}
+
+#[test]
+fn controller_transport_selection_is_applied_in_both_directions() {
+    futures_lite::future::block_on(async {
+        let listener = Listener::<U>::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut offer = request();
+        offer.transport.downlink.fec = FecConfig::Rs {
+            data_shards: 8,
+            parity_shards: 2,
+        };
+        offer.transport.downlink.congestion = CongestionAlgorithm::Off;
+        offer.transport.downlink.reassembly_timeout_ms = 500;
+        offer.transport.uplink.congestion = CongestionAlgorithm::Cdg;
+        offer.transport.uplink.reassembly_timeout_ms = 300;
+        let expected = offer.transport;
+        let host = async {
+            let (io, ()) = SessionIo::<Psk, U>::accept(
+                listener,
+                &Psk::new([42; 32]),
+                available(),
+                Duration::from_secs(2),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(io.negotiated().transport, expected);
+            assert!(io.stats().cdg.is_none());
+            assert_eq!(io.stream_config().fec_group_size, 8);
+            assert_eq!(io.stream_config().fec_parity_shards, 2);
+            assert_eq!(io.stream_config().reassembly_timeout_ms, 300);
+        };
+        let client = async {
+            let (io, ()) = SessionIo::<Psk, U>::connect(
+                "127.0.0.1:0".parse().unwrap(),
+                address,
+                &Psk::new([42; 32]),
+                offer,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(io.negotiated().transport, expected);
+            assert!(io.stats().cdg.is_some());
+            assert_eq!(io.stream_config().fec_group_size, 0);
+            assert_eq!(io.stream_config().reassembly_timeout_ms, 500);
+        };
+        futures_lite::future::zip(host, client).await;
+    });
+}
+#[test]
+fn transport_capabilities_reject_unsupported_rs_and_cdg() {
+    let mut caps = available();
+    let mut offer = request();
+    offer.transport.downlink.fec = FecConfig::Rs {
+        data_shards: 8,
+        parity_shards: 2,
+    };
+    caps.transport.max_parity_shards = 1;
+    assert!(caps.select(&offer).is_err());
+    caps.transport.max_parity_shards = 2;
+    assert!(caps.select(&offer).is_ok());
+    caps.transport.rs = false;
+    assert!(caps.select(&offer).is_err());
+    offer.transport.downlink.fec = FecConfig::Off;
+    caps.transport.cdg = false;
+    assert!(caps.select(&offer).is_err());
+    offer.transport.downlink.congestion = CongestionAlgorithm::Off;
+    assert!(caps.select(&offer).is_ok());
 }

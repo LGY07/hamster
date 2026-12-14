@@ -7,6 +7,10 @@ use crate::{
     protocol::{AudioFormat, MediaPacket, Track, VideoFormat},
 };
 pub use registry::{Backends, SelectedCodec};
+/// Encoder output batches keep a single access unit inline. Buffered codecs may
+/// return any number of packets; larger batches spill to the heap without loss.
+pub type MediaPackets = smallvec::SmallVec<[MediaPacket; 1]>;
+pub use smallvec::smallvec as media_packets;
 
 pub struct RawVideoFrame<'a> {
     pub timestamp_us: u64,
@@ -24,9 +28,9 @@ pub trait VideoEncoder: Send {
         Ok(false)
     }
     /// Returns complete elementary-stream access units. Backends may buffer frames.
-    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>>;
+    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<crate::codec::MediaPackets>;
     fn request_keyframe(&mut self) -> Result<()>;
-    fn flush(&mut self) -> Result<Vec<MediaPacket>>;
+    fn flush(&mut self) -> Result<crate::codec::MediaPackets>;
 }
 pub trait VideoDecoder: Send {
     const CODEC: VideoCodec;
@@ -69,7 +73,8 @@ pub trait AudioEncoder: Send {
         codec == Self::CODEC
     }
     fn format(&self) -> &AudioFormat;
-    fn encode(&mut self, timestamp_us: u64, pcm_s16le: &[u8]) -> Result<Vec<MediaPacket>>;
+    fn encode(&mut self, timestamp_us: u64, pcm_s16le: &[u8])
+    -> Result<crate::codec::MediaPackets>;
 }
 pub trait AudioDecoder: Send {
     const CODEC: AudioCodec;
@@ -110,10 +115,39 @@ impl<V: VideoEncoder, A: AudioEncoder> MediaEncoder<V, A> {
     pub fn audio(&mut self) -> &mut A {
         &mut self.audio
     }
-    pub fn encode_video(&mut self, frame: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
+    pub fn encode_video(&mut self, frame: RawVideoFrame<'_>) -> Result<crate::codec::MediaPackets> {
         self.video.encode(frame)
     }
-    pub fn encode_audio(&mut self, timestamp_us: u64, samples: &[u8]) -> Result<Vec<MediaPacket>> {
+    pub fn encode_audio(
+        &mut self,
+        timestamp_us: u64,
+        samples: &[u8],
+    ) -> Result<crate::codec::MediaPackets> {
         self.audio.encode(timestamp_us, samples)
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    #[test]
+    fn single_packet_stays_inline_and_buffered_output_spills_in_order() {
+        let packet = |timestamp_us| MediaPacket {
+            track: Track::Video,
+            timestamp_us,
+            keyframe: true,
+            data: Default::default(),
+        };
+        let mut packets: MediaPackets = media_packets![packet(0)];
+        assert!(!packets.spilled());
+        packets.extend((1..8).map(packet));
+        assert!(packets.spilled());
+        assert_eq!(
+            packets
+                .into_iter()
+                .map(|p| p.timestamp_us)
+                .collect::<Vec<_>>(),
+            (0..8).collect::<Vec<_>>()
+        );
     }
 }

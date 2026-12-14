@@ -59,6 +59,7 @@ fn all_frame_sizes_and_tracks_interoperate_with_libopus() {
                     let timestamp = 123 + frame * frame_samples as u64 * 1_000_000 / 48_000;
                     let packets = encoder.encode(timestamp, &input).unwrap();
                     assert_eq!(packets.len(), 1);
+                    assert!(!packets.spilled());
                     let p = &packets[0];
                     let expected_packet = reference_encoder
                         .encode_vec(&signal(frame_samples, count), 4000)

@@ -13,10 +13,11 @@ categories = ["network-programming", "no-std"]
 
 [features]
 default = []
-alloc = ["dep:bytes", "serde/alloc"]
+alloc = ["dep:bytes", "serde/alloc", "dep:smallvec"]
 std = ["alloc", "dep:compio-buf", "serde/std", "bytes/std"]
 
 [dependencies]
+smallvec = { workspace = true, optional = true }
 serde = { version = "1", default-features = false, features = ["derive"] }
 thiserror = { workspace = true }
 bytes = { workspace = true, optional = true }

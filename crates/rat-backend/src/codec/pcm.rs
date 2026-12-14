@@ -27,7 +27,11 @@ impl AudioEncoder for PcmS16 {
     fn format(&self) -> &AudioFormat {
         &self.format
     }
-    fn encode(&mut self, timestamp_us: u64, pcm_s16le: &[u8]) -> Result<Vec<MediaPacket>> {
+    fn encode(
+        &mut self,
+        timestamp_us: u64,
+        pcm_s16le: &[u8],
+    ) -> Result<rat_core::codec::MediaPackets> {
         let alignment = self.format.channels as usize * 2;
         if pcm_s16le.is_empty()
             || !pcm_s16le.len().is_multiple_of(alignment)
@@ -37,7 +41,7 @@ impl AudioEncoder for PcmS16 {
                 "PCM packet is empty, misaligned or oversized".into(),
             ));
         }
-        Ok(vec![MediaPacket {
+        Ok(rat_core::codec::media_packets![MediaPacket {
             track: self.track,
             timestamp_us,
             keyframe: false,

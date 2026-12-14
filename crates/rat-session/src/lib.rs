@@ -21,6 +21,15 @@
 //! handshake timeout; failure rejects selection. The caller owns resource cleanup on failure
 //! or cancellation. Hosts can use `SessionListener::accept_prepared` for asynchronous setup.
 //!
+//! # Transport policy
+//!
+//! Use SessionBuilder::transport_config with protocol::TransportConfig to choose downlink
+//! (host video/system audio) and uplink (controller microphone) independently. Each direction
+//! selects Off/CDG, Off/RS FEC and a receiver assembly deadline. The host advertises and
+//! validates TransportCapabilities; Ready confirms the exact selection. FEC defaults off.
+//! HostBuilder::transport_capabilities can restrict algorithms and RS shard limits.
+//! The effective policy is available through negotiated().transport; no host file is changed.
+//!
 //! # Session operation
 //!
 //! Drive `Session::poll` regularly (typically at intervals no longer than 20 ms) to process
@@ -48,7 +57,11 @@ pub mod backend;
 pub mod codec;
 pub mod congestion;
 pub mod discovery;
+mod fec;
 mod flight;
+mod fragment_map;
+mod recovery;
+mod scheduling;
 pub mod session;
 mod timing;
 pub mod transport;

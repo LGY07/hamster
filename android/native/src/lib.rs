@@ -8,6 +8,7 @@ mod input_queue;
 #[cfg(any(target_os = "android", test))]
 mod input_start;
 mod media_socket;
+mod native_frames;
 mod pyro;
 #[cfg(target_os = "android")]
 mod pyro_surface;
@@ -154,6 +155,8 @@ pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_run<'local>(
                     env,
                     callback: &callback,
                     video_timing: None,
+                    native_video: false,
+                    owner: id,
                 };
                 futures_lite::future::block_on(client::run(request, key, &control, &mut sink))
             }));
@@ -207,6 +210,8 @@ fn jni_error(_: jni::errors::Error) -> Error {
     Error::Backend("Android media callback failed".into())
 }
 struct JniSink<'a, 'local> {
+    native_video: bool,
+    owner: i64,
     video_timing: Option<(u64, u64, std::time::Instant)>,
     env: &'a mut Env<'local>,
     callback: &'a JObject<'local>,
@@ -217,6 +222,7 @@ impl Sink for JniSink<'_, '_> {
             age.map(|(age, uncertainty)| (age, uncertainty, std::time::Instant::now()));
     }
     fn prepare(&mut self, negotiated: &Negotiated) -> Result<()> {
+        self.native_video = negotiated.video.codec == rat_core::config::VideoCodec::PyroWave;
         let json = serde_json::to_string(negotiated)
             .map_err(|_| Error::Backend("negotiated format serialization".into()))?;
         let json = self.env.new_string(json).map_err(jni_error)?.auto();
@@ -246,6 +252,34 @@ impl Sink for JniSink<'_, '_> {
         Ok(())
     }
     fn media(&mut self, packet: &MediaPacket) -> Result<()> {
+        if self.native_video && packet.track == Track::Video {
+            let timing = self.video_timing.take().map(|(age, uncertainty, at)| {
+                (
+                    age.saturating_add(at.elapsed().as_micros() as u64) as i64,
+                    uncertainty as i64,
+                )
+            });
+            let token = native_frames::retain(self.owner, packet)?;
+            let result = self
+                .env
+                .call_method(
+                    self.callback,
+                    jni::jni_str!("onNativeVideo"),
+                    jni::jni_sig!((long, long, boolean, long, long) -> void),
+                    &[
+                        JValue::Long(token),
+                        JValue::Long(packet.timestamp_us as i64),
+                        JValue::Bool(packet.keyframe),
+                        JValue::Long(timing.map_or(-1, |value| value.0)),
+                        JValue::Long(timing.map_or(-1, |value| value.1)),
+                    ],
+                )
+                .map_err(jni_error);
+            if result.is_err() {
+                native_frames::release(token);
+            }
+            return result.map(|_| ());
+        }
         let bytes = self
             .env
             .byte_array_from_slice(&packet.data)

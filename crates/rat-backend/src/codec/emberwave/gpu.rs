@@ -79,20 +79,20 @@ impl EmberWaveEncoder {
         &mut self,
         timestamp_us: u64,
         picture: TexturePicture<'_>,
-    ) -> Result<Vec<MediaPacket>> {
+    ) -> Result<rat_core::codec::MediaPackets> {
         let data = self
             .encoder
             .encode_textures(picture, self.budget)
             .map_err(backend_error)?;
         self.packet(timestamp_us, data)
     }
-    fn packet(&self, timestamp_us: u64, data: Vec<u8>) -> Result<Vec<MediaPacket>> {
+    fn packet(&self, timestamp_us: u64, data: Vec<u8>) -> Result<rat_core::codec::MediaPackets> {
         if data.len() > MAX_FRAME - 1024 {
             return Err(Error::Backend(
                 "PyroWave frame exceeds transport limit".into(),
             ));
         }
-        Ok(vec![MediaPacket {
+        Ok(rat_core::codec::media_packets![MediaPacket {
             track: Track::Video,
             timestamp_us,
             keyframe: true,
@@ -114,7 +114,7 @@ impl VideoEncoder for EmberWaveEncoder {
         self.format.bitrate_kbps = bitrate_kbps;
         Ok(true)
     }
-    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
+    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<rat_core::codec::MediaPackets> {
         let pixels = self.format.width as usize * self.format.height as usize;
         if frame.rgb24.len() != pixels * 3 {
             return Err(Error::Config("RGB24 frame size mismatch".into()));
@@ -139,8 +139,8 @@ impl VideoEncoder for EmberWaveEncoder {
     fn request_keyframe(&mut self) -> Result<()> {
         Ok(())
     }
-    fn flush(&mut self) -> Result<Vec<MediaPacket>> {
-        Ok(Vec::new())
+    fn flush(&mut self) -> Result<rat_core::codec::MediaPackets> {
+        Ok(rat_core::codec::MediaPackets::new())
     }
 }
 

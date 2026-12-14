@@ -76,7 +76,7 @@ impl VideoEncoder for EmberWaveCpuEncoder {
         self.format.bitrate_kbps = bitrate_kbps;
         Ok(true)
     }
-    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
+    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<rat_core::codec::MediaPackets> {
         let pixels = self.format.width as usize * self.format.height as usize;
         if frame.rgb24.len() != pixels * 3 {
             return Err(Error::Config("RGB24 frame size mismatch".into()));
@@ -103,7 +103,7 @@ impl VideoEncoder for EmberWaveCpuEncoder {
                 self.budget,
             )
             .map_err(|e| Error::Backend(e.to_string()))?;
-        Ok(vec![MediaPacket {
+        Ok(rat_core::codec::media_packets![MediaPacket {
             track: Track::Video,
             timestamp_us: frame.timestamp_us,
             keyframe: true,
@@ -113,8 +113,8 @@ impl VideoEncoder for EmberWaveCpuEncoder {
     fn request_keyframe(&mut self) -> Result<()> {
         Ok(())
     }
-    fn flush(&mut self) -> Result<Vec<MediaPacket>> {
-        Ok(Vec::new())
+    fn flush(&mut self) -> Result<rat_core::codec::MediaPackets> {
+        Ok(rat_core::codec::MediaPackets::new())
     }
 }
 

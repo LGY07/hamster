@@ -245,7 +245,7 @@ impl VideoEncoder for PyroWaveEncoder {
             Encoder::Cpu(encoder) => encoder.format(),
         }
     }
-    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
+    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<rat_core::codec::MediaPackets> {
         match &mut self.0 {
             #[cfg(all(feature = "emberwave", not(target_arch = "wasm32")))]
             Encoder::Gpu(encoder) => encoder.encode(frame),
@@ -262,8 +262,8 @@ impl VideoEncoder for PyroWaveEncoder {
     fn request_keyframe(&mut self) -> Result<()> {
         Ok(())
     }
-    fn flush(&mut self) -> Result<Vec<MediaPacket>> {
-        Ok(Vec::new())
+    fn flush(&mut self) -> Result<rat_core::codec::MediaPackets> {
+        Ok(rat_core::codec::MediaPackets::new())
     }
 }
 impl PyroWaveDecoder {

@@ -1,7 +1,7 @@
 use crate::{Error, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{io, path::Path};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Annotated TOML template embedded in the binary; no runtime template file is needed.
@@ -19,6 +19,8 @@ pub struct Config {
     pub token: Vec<TokenConfig>,
     #[serde(default)]
     pub daemon: Daemon,
+    #[serde(default)]
+    pub stream: rat_session::transport::StreamConfig,
 }
 
 // Deliberately no Debug: credentials and their contents must not appear in diagnostics.
@@ -97,7 +99,9 @@ impl Default for Daemon {
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let text = Zeroizing::new(std::fs::read_to_string(path)?);
+        let path = path.as_ref();
+        let text =
+            Zeroizing::new(std::fs::read_to_string(path).map_err(|error| load_error(path, error))?);
         let config = Self::parse(&text)?;
         config.validate()?;
         Ok(config)
@@ -113,6 +117,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.stream.validate()?;
         rat_core::config::HostConfig {
             name: self.daemon.name.clone(),
             bind: self.daemon.bind,
@@ -162,6 +167,22 @@ impl Config {
             })
             .collect()
     }
+}
+
+fn load_error(path: &Path, error: io::Error) -> Error {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let reason = match error.kind() {
+        io::ErrorKind::NotFound =>
+            "configuration file not found; generate one with `wheel config generate <PATH>`, or select an existing file with `--config <PATH>`".to_owned(),
+        io::ErrorKind::PermissionDenied =>
+            "permission denied while reading configuration; grant this user read access or select another file with `--config <PATH>`".to_owned(),
+        io::ErrorKind::IsADirectory =>
+            "configuration path is a directory; --config must name a TOML file".to_owned(),
+        io::ErrorKind::InvalidData =>
+            "configuration file must contain valid UTF-8 text".to_owned(),
+        _ => format!("could not read configuration: {error}"),
+    };
+    Error::Config(format!("{}: {reason}", path.display()))
 }
 
 #[cfg(test)]
@@ -261,5 +282,24 @@ mod key_tests {
                 "invalid configuration: token.key must contain exactly 64 hexadecimal digits"
             );
         }
+    }
+    #[test]
+    fn missing_config_shows_absolute_path_and_recovery_commands() {
+        let path = Path::new("missing-config-parent").join("wheel.toml");
+        let error = load_error(&path, io::Error::from(io::ErrorKind::NotFound)).to_string();
+        assert!(error.contains(&std::path::absolute(&path).unwrap().display().to_string()));
+        assert!(error.contains("configuration file not found"));
+        assert!(error.contains("wheel config generate <PATH>"));
+        assert!(error.contains("--config <PATH>"));
+    }
+    #[test]
+    fn permission_and_invalid_text_have_specific_diagnostics() {
+        let path = Path::new("wheel.toml");
+        let permission =
+            load_error(path, io::Error::from(io::ErrorKind::PermissionDenied)).to_string();
+        assert!(permission.contains("read access"));
+        let invalid = load_error(path, io::Error::from(io::ErrorKind::InvalidData)).to_string();
+        assert!(invalid.contains("UTF-8"));
+        assert!(!invalid.contains("generate"));
     }
 }

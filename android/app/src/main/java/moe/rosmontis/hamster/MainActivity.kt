@@ -128,7 +128,16 @@ private fun HomeScreen(state: AppState, model: HamsterViewModel) {
     var deleting by remember { mutableStateOf<SavedInstance?>(null) }
     var defaultsOpen by rememberSaveable { mutableStateOf(false) }
     var keyboardMappingsOpen by rememberSaveable { mutableStateOf(false) }
+    var defaultsInitial by remember { mutableStateOf(state.settings) }
+    var defaultsDraft by remember { mutableStateOf(state.settings) }
+    var pendingDefaultsExit by remember { mutableStateOf<(() -> Unit)?>(null) }
     val showingDefaults = page == 3 && defaultsOpen
+    val defaultsModified = showingDefaults && defaultsDraft != defaultsInitial
+    val leaveSettings: (() -> Unit) -> Unit = { action ->
+        if (defaultsModified) pendingDefaultsExit = action else action()
+    }
+    val settingsBack = { leaveSettings { defaultsOpen = false; keyboardMappingsOpen = false } }
+    val context = androidx.compose.ui.platform.LocalContext.current
     val showingKeyboardMappings = page == 3 && keyboardMappingsOpen
     val settingsChild = when {
         showingKeyboardMappings -> "keyboard"
@@ -137,6 +146,25 @@ private fun HomeScreen(state: AppState, model: HamsterViewModel) {
     }
 
     LaunchedEffect(page) { if (page != 3) { defaultsOpen = false; keyboardMappingsOpen = false } }
+    AnimatedContent(
+        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface),
+        targetState = editing.takeIf { editorOpen },
+        contentKey = { it?.id ?: "home" },
+        transitionSpec = {
+            val motion = tween<androidx.compose.ui.unit.IntOffset>(300,
+                easing = androidx.compose.animation.core.FastOutSlowInEasing)
+            if (targetState != null) {
+                (slideInHorizontally(motion) { it } togetherWith
+                    slideOutHorizontally(motion) { -it / 4 }).apply { targetContentZIndex = 1f }
+            } else {
+                (slideInHorizontally(motion) { -it / 4 } togetherWith
+                    slideOutHorizontally(motion) { it }).apply { targetContentZIndex = -1f }
+            }.using(null)
+        }, label = "instance editor transition",
+    ) { instance ->
+        if (instance != null) {
+            InstanceEditor(instance, state, model, onDismiss = { editorOpen = false })
+        } else {
     Scaffold(
         topBar = { TopAppBar(
             title = {
@@ -150,23 +178,39 @@ private fun HomeScreen(state: AppState, model: HamsterViewModel) {
                 }
             },
             navigationIcon = {
-                if (settingsChild.isNotEmpty()) IconButton(onClick = { defaultsOpen = false; keyboardMappingsOpen = false }) {
+                if (settingsChild.isNotEmpty()) IconButton(onClick = settingsBack) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回设置")
                 }
             }) },
         bottomBar = {
             NavigationBar {
-                NavigationBarItem(selected = page == 0, onClick = { page = 0 },
+                NavigationBarItem(selected = page == 0, onClick = { if (page != 0) leaveSettings { page = 0 } },
                     icon = { Icon(Icons.Default.Home, null) }, label = { Text("概览") })
-                NavigationBarItem(selected = page == 1, onClick = { page = 1 },
+                NavigationBarItem(selected = page == 1, onClick = { if (page != 1) leaveSettings { page = 1 } },
                     icon = { Icon(Icons.Default.Dns, null) }, label = { Text("实例") })
-                NavigationBarItem(selected = page == 2, onClick = { page = 2 },
+                NavigationBarItem(selected = page == 2, onClick = { if (page != 2) leaveSettings { page = 2 } },
                     icon = { Icon(Icons.Default.Usb, null) }, label = { Text("外设") })
-                NavigationBarItem(selected = page == 3, onClick = { page = 3 },
+                NavigationBarItem(selected = page == 3, onClick = { if (page != 3) leaveSettings { page = 3 } },
                     icon = { Icon(Icons.Default.Settings, null) }, label = { Text("设置") })
             }
         },
         floatingActionButton = {
+            if (showingDefaults) {
+                ConfigurationActions(
+                    modified = defaultsModified,
+                    saveLabel = "保存默认配置",
+                    resetLabel = "恢复内置预设",
+                    onReset = { defaultsDraft = ConnectionSettings().copy(endpoint = defaultsDraft.endpoint) },
+                    onSave = {
+                        val error = defaultsDraft.validationError()
+                        if (error != null) Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
+                        else {
+                            model.settings(defaultsDraft)
+                            defaultsInitial = defaultsDraft
+                            defaultsOpen = false
+                        }
+                    })
+            } else {
             AnimatedContent(targetState = page.takeIf { it == 1 || it == 2 },
                 transitionSpec = {
                     (fadeIn(tween(200)) + scaleIn(tween(240), initialScale = 0.85f)) togetherWith
@@ -180,9 +224,11 @@ private fun HomeScreen(state: AppState, model: HamsterViewModel) {
                     else -> Unit
                 }
             }
+            }
         },
     ) { padding ->
-        PredictiveBackSurface(enabled = settingsChild.isNotEmpty(), onBack = { defaultsOpen = false; keyboardMappingsOpen = false }, modifier = Modifier.padding(padding)) {
+        PredictiveBackSurface(enabled = settingsChild.isNotEmpty() && pendingDefaultsExit == null,
+            onBack = settingsBack, modifier = Modifier.padding(padding).imePadding()) {
             AnimatedContent(targetState = page to settingsChild,
                 transitionSpec = {
                     (fadeIn(tween(240)) + slideInHorizontally(tween(280)) { it / 12 }) togetherWith
@@ -197,11 +243,10 @@ private fun HomeScreen(state: AppState, model: HamsterViewModel) {
             else if (renderPage == 1 && state.instances.isEmpty())
                 EmptyPage(Icons.Default.Computer, "暂无实例")
             else LazyColumn(Modifier.widthIn(max = 720.dp).fillMaxWidth(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 100.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = if (renderSettingsChild == "defaults") 164.dp else 100.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (renderPage == 1) {
                     items(state.instances, key = { it.id }) { instance ->
-                        var menu by remember { mutableStateOf(false) }
                         Card(onClick = { model.connect(instance) }, modifier = Modifier.fillMaxWidth(),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                             Row(Modifier.fillMaxWidth().padding(start = 20.dp, top = 16.dp, bottom = 16.dp, end = 8.dp),
@@ -214,15 +259,12 @@ private fun HomeScreen(state: AppState, model: HamsterViewModel) {
                                     Text("${instance.settings.codec.uppercase()} · ${instance.settings.height}p · ${instance.settings.fps} 帧",
                                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                Box {
-                                    IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "实例选项") }
-                                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                        DropdownMenuItem(text = { Text("连接") }, onClick = { menu = false; model.connect(instance) },
-                                            leadingIcon = { Icon(Icons.Default.PlayArrow, null) })
-                                        DropdownMenuItem(text = { Text("编辑") }, onClick = { menu = false; editing = instance; editorOpen = true },
-                                            leadingIcon = { Icon(Icons.Default.Edit, null) })
-                                        DropdownMenuItem(text = { Text("删除") }, onClick = { menu = false; deleting = instance },
-                                            leadingIcon = { Icon(Icons.Default.Delete, null) })
+                                Row {
+                                    IconButton(onClick = { editing = instance; editorOpen = true }) {
+                                        Icon(Icons.Default.Edit, "编辑实例")
+                                    }
+                                    IconButton(onClick = { deleting = instance }) {
+                                        Icon(Icons.Default.Delete, "删除实例")
                                     }
                                 }
                             }
@@ -234,16 +276,16 @@ private fun HomeScreen(state: AppState, model: HamsterViewModel) {
                             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text("用于新建实例，已有实例可单独编辑。", style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                ProfileControls(state.settings, model::settings, model)
+                                StreamConfigurationControls(defaultsDraft, { defaultsDraft = it }, model)
                             }
                         }
                     }
                 } else {
                     item {
-                        Card(onClick = { defaultsOpen = true }, modifier = Modifier.fillMaxWidth(),
+                        Card(onClick = { defaultsInitial = state.settings; defaultsDraft = state.settings; defaultsOpen = true }, modifier = Modifier.fillMaxWidth(),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                             ListItem(headlineContent = { Text("默认串流配置") },
-                                supportingContent = { Text("新建实例的编码、分辨率、帧率与码率") },
+                                supportingContent = { Text("新建实例的基础与高级串流设置") },
                                 leadingContent = { Icon(Icons.Default.Tune, null) },
                                 trailingContent = { Icon(Icons.Default.ChevronRight, "打开默认串流配置") },
                                 colors = ListItemDefaults.colors(containerColor = Color.Transparent))
@@ -296,7 +338,21 @@ private fun HomeScreen(state: AppState, model: HamsterViewModel) {
     }
         }
     }
-    if (editorOpen) InstanceEditor(editing, state, model, onDismiss = { editorOpen = false })
+        }
+    }
+    pendingDefaultsExit?.let { exit ->
+        AlertDialog(onDismissRequest = { pendingDefaultsExit = null },
+            title = { Text("放弃修改？") }, text = { Text("尚未保存的默认配置修改将丢失。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDefaultsExit = null
+                    defaultsDraft = defaultsInitial
+                    exit()
+                }) { Text("放弃修改") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDefaultsExit = null }) { Text("继续编辑") } })
+    }
+    if (editorOpen && editing == null) InstanceEditor(null, state, model, onDismiss = { editorOpen = false })
     deleting?.let { instance ->
         AlertDialog(onDismissRequest = { deleting = null }, title = { Text("删除实例？") },
             text = { Text("将移除“${instance.name}”及其保存的密钥。") },
@@ -371,20 +427,25 @@ private fun <T> DecoderPolicySetting(title: String, selected: T, options: List<T
 
 @Composable
 private fun PredictiveBackSurface(enabled: Boolean, onBack: () -> Unit, modifier: Modifier = Modifier,
+    resetOnCommit: Boolean = true,
     content: @Composable () -> Unit) {
     val progress = remember { Animatable(0f) }
     var edge by remember { mutableIntStateOf(0) }
     PredictiveBackHandler(enabled) { events ->
+        var committed = false
         try {
             events.collect { event ->
                 edge = event.swipeEdge
                 progress.snapTo(event.progress)
             }
             onBack()
+            committed = true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } finally {
-            withContext(NonCancellable) { progress.animateTo(0f, tween(180)) }
+            if (!committed || resetOnCommit) {
+                withContext(NonCancellable) { progress.animateTo(0f, tween(180)) }
+            }
         }
     }
     Box(modifier.fillMaxSize().graphicsLayer {
@@ -402,19 +463,41 @@ private fun SectionLabel(text: String) {
         color = MaterialTheme.colorScheme.primary)
 }
 
+@Composable
+private fun ConfigurationActions(modified: Boolean, saveLabel: String, resetLabel: String,
+    onReset: () -> Unit, onSave: () -> Unit) {
+    Column(Modifier.imePadding(), horizontalAlignment = Alignment.End) {
+        AnimatedVisibility(visible = modified,
+            enter = scaleIn(tween(180)) + fadeIn(tween(120)),
+            exit = scaleOut(tween(140)) + fadeOut(tween(100))) {
+            ExtendedFloatingActionButton(onClick = onSave, modifier = Modifier.padding(bottom = 12.dp),
+                icon = { Icon(Icons.Default.Check, saveLabel) }, text = { Text("保存") })
+        }
+        ExtendedFloatingActionButton(onClick = onReset,
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            icon = { Icon(Icons.Default.Restore, resetLabel) }, text = { Text("默认") })
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun InstanceEditor(instance: SavedInstance?, state: AppState, model: HamsterViewModel, onDismiss: () -> Unit) {
-    var name by remember { mutableStateOf(instance?.name ?: "") }
-    var settings by remember { mutableStateOf(instance?.settings ?: state.settings.copy(endpoint = "")) }
-    var key by remember { mutableStateOf(instance?.let(model::instanceKey) ?: "") }
+    val initialName = remember { instance?.name ?: "" }
+    val initialSettings = remember { instance?.settings ?: state.settings.copy(endpoint = "") }
+    val initialKey = remember { instance?.let(model::instanceKey) ?: "" }
+    var name by remember { mutableStateOf(initialName) }
+    var settings by remember { mutableStateOf(initialSettings) }
+    var key by remember { mutableStateOf(initialKey) }
+    val modified = name != initialName || settings != initialSettings || key != initialKey
+    var confirmDiscard by remember { mutableStateOf(false) }
+    val requestDismiss = { if (modified) confirmDiscard = true else onDismiss() }
+    val save = { if (model.saveInstance(instance?.id, name, settings, key)) onDismiss() }
     var showKey by remember { mutableStateOf(false) }
-    var advanced by remember { mutableStateOf(false) }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 24.dp)
-            .padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text(if (instance == null) "创建实例" else "编辑实例", style = MaterialTheme.typography.titleLarge)
+    val editorContent: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)
+            .padding(bottom = if (instance != null) 164.dp else 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            if (instance == null) Text("创建实例", style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("实例名称") }, singleLine = true)
             OutlinedTextField(settings.endpoint, { settings = settings.copy(endpoint = it) }, Modifier.fillMaxWidth(),
                 label = { Text("主机地址") }, placeholder = { Text("192.168.1.100:24800") }, singleLine = true,
@@ -438,18 +521,56 @@ private fun InstanceEditor(instance: SavedInstance?, state: AppState, model: Ham
                 trailingIcon = { IconButton(onClick = { showKey = !showKey }) {
                     Icon(if (showKey) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (showKey) "隐藏密钥" else "显示密钥")
                 } })
-            HorizontalDivider()
-            TextButton(onClick = { advanced = !advanced }, modifier = Modifier.fillMaxWidth()) {
-                Text("高级串流预设", Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Start)
-                Icon(if (advanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = if (advanced) "收起" else "展开")
+            if (instance != null) {
+                HorizontalDivider()
+                SectionLabel("串流设置")
+                StreamConfigurationControls(settings, { settings = it }, model)
             }
-            if (advanced) ProfileControls(settings, { settings = it }, model)
-            Button(onClick = { if (model.saveInstance(instance?.id, name, settings, key)) onDismiss() },
-                modifier = Modifier.fillMaxWidth(), enabled = name.isNotBlank() && settings.endpoint.isNotBlank() && Regex("[0-9a-fA-F]{64}").matches(key.trim()) && settings.validationError() == null) {
-                Text("保存")
+            if (instance == null) {
+                Button(onClick = save,
+                    modifier = Modifier.fillMaxWidth(), enabled = name.isNotBlank() && settings.endpoint.isNotBlank() && Regex("[0-9a-fA-F]{64}").matches(key.trim()) && settings.validationError() == null) {
+                    Text("保存")
+                }
             }
         }
+    }
+    if (instance != null) {
+        Scaffold(topBar = {
+            TopAppBar(title = { Text("编辑实例") },
+                navigationIcon = {
+                    IconButton(onClick = requestDismiss) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回实例列表")
+                    }
+                })
+        }, floatingActionButton = {
+            ConfigurationActions(modified = modified, saveLabel = "保存修改",
+                resetLabel = "恢复全局串流配置",
+                onReset = { settings = state.settings.copy(endpoint = settings.endpoint) },
+                onSave = save)
+        }) { padding ->
+            PredictiveBackSurface(enabled = !confirmDiscard, onBack = requestDismiss, resetOnCommit = modified,
+                modifier = Modifier.padding(padding).imePadding()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    editorContent(Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(top = 8.dp))
+                }
+            }
+        }
+    } else {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(onDismissRequest = requestDismiss, sheetState = sheetState) {
+            editorContent(Modifier.fillMaxWidth().imePadding())
+        }
+    }
+    if (confirmDiscard) {
+        AlertDialog(onDismissRequest = { confirmDiscard = false },
+            title = { Text("放弃修改？") },
+            text = { Text("尚未保存的修改将丢失。") },
+            confirmButton = {
+                TextButton(onClick = { confirmDiscard = false; onDismiss() }) { Text("放弃修改") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDiscard = false }) { Text("继续编辑") }
+            })
     }
 }
 
@@ -682,4 +803,75 @@ private fun StreamSurface(modifier: Modifier, model: HamsterViewModel, connected
     }, onRelease = { model.releaseCapture(); model.surface(null) }, update = { view ->
         if (connected && view.isAttachedToWindow) model.capture(view) else model.releaseCapture()
     })
+}
+
+@Composable
+private fun StreamConfigurationControls(settings: ConnectionSettings, change: (ConnectionSettings) -> Unit, model: HamsterViewModel) {
+    var expanded by remember { mutableStateOf(false) }
+    val arrowRotation by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f, animationSpec = tween(220), label = "advanced settings arrow")
+    ProfileControls(settings, change, model)
+    HorizontalDivider()
+    // Keep the header and animated content together so the outer form spacing
+    // does not appear/disappear as an extra item during the transition.
+    Column(Modifier.fillMaxWidth()) {
+        TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
+            Text("高级配置", Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Start)
+            Icon(Icons.Default.ExpandMore, if (expanded) "收起高级配置" else "展开高级配置",
+                Modifier.graphicsLayer { rotationZ = arrowRotation })
+        }
+        AnimatedVisibility(visible = expanded,
+            enter = expandVertically(animationSpec = tween(220), expandFrom = Alignment.Top),
+            exit = shrinkVertically(animationSpec = tween(220), shrinkTowards = Alignment.Top)) {
+            Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                var uplink by remember { mutableStateOf(false) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(!uplink, { uplink = false }, { Text("下行 · 视频与系统音频") })
+                    FilterChip(uplink, { uplink = true }, { Text("上行 · 麦克风") })
+                }
+                key(uplink) {
+                    AdvancedStreamControls(if (uplink) settings.advanced.uplink else settings.advanced.downlink) {
+                        change(settings.copy(advanced = if (uplink) settings.advanced.copy(uplink = it) else settings.advanced.copy(downlink = it)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdvancedStreamControls(draft: AdvancedStreamSettings, change: (AdvancedStreamSettings) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        NumericOption("帧重组超时（ms）", draft.reassemblyTimeoutMs, { change(draft.copy(reassemblyTimeoutMs = it)) })
+        Text("默认 150 ms。高延迟链路可先尝试 500 ms；完整帧收齐后立即交付。", style = MaterialTheme.typography.bodySmall)
+        NumericOption("RS 每组数据分片数（0 关闭）", draft.fecGroupSize, { change(draft.copy(fecGroupSize = it)) })
+        NumericOption("RS 每组校验分片数（1–8）", draft.fecParityShards, { change(draft.copy(fecParityShards = it)) })
+        Text("FEC 默认关闭。每组可恢复不超过校验片数的缺片；增加校验会占用带宽。", style = MaterialTheme.typography.bodySmall)
+        StreamOption("启用带宽探测", draft.bandwidthProbe) { change(draft.copy(bandwidthProbe = it)) }
+        NumericOption("探测排队预算（ms）", draft.probeQueueBudgetMs, { change(draft.copy(probeQueueBudgetMs = it)) })
+        NumericOption("探测间隔（ms）", draft.probeIntervalMs, { change(draft.copy(probeIntervalMs = it)) })
+        StreamOption("使用 CDG 拥塞控制", draft.cdgEnabled) { change(draft.copy(cdgEnabled = it)) }
+        Text("主控端选择此方向的发送策略，连接时由主机验证；关闭 CDG 后使用固定码率 pacing。", style = MaterialTheme.typography.bodySmall)
+        NumericOption("初始 RTT（ms）", draft.initialRttMs, { change(draft.copy(initialRttMs = it)) })
+        NumericOption("初始窗口（包）", draft.initialWindowPackets, { change(draft.copy(initialWindowPackets = it)) })
+        NumericOption("延迟梯度门槛（ms）", draft.delayGradientMs, { change(draft.copy(delayGradientMs = it)) })
+        NumericOption("最小延迟退让间隔（ms）", draft.delayBackoffIntervalMs, { change(draft.copy(delayBackoffIntervalMs = it)) })
+        DecimalStreamOption("延迟退让概率系数", draft.delayProbabilityFactor) { change(draft.copy(delayProbabilityFactor = it)) }
+        DecimalStreamOption("延迟退让窗口乘数", draft.delayBackoffMultiplier) { change(draft.copy(delayBackoffMultiplier = it)) }
+        DecimalStreamOption("丢包退让窗口乘数", draft.lossBackoffMultiplier) { change(draft.copy(lossBackoffMultiplier = it)) }
+        NumericOption("RTT 平滑时间（ms）", draft.rttSmoothingMs, { change(draft.copy(rttSmoothingMs = it)) })
+        draft.validationError()?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        OutlinedButton(onClick = { change(AdvancedStreamSettings()) }) { Text("恢复默认") }
+    }
+}
+
+@Composable
+private fun DecimalStreamOption(label: String, value: Double, change: (Double) -> Unit) {
+    var text by remember { mutableStateOf(value.toString()) }
+    LaunchedEffect(value) { if (text.toDoubleOrNull() != value) text = value.toString() }
+    OutlinedTextField(text, { input ->
+        text = input
+        change(input.toDoubleOrNull() ?: 0.0)
+    }, Modifier.fillMaxWidth(), label = { Text(label) }, singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
 }

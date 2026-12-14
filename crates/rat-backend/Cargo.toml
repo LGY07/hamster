@@ -32,7 +32,7 @@ rat-core = { path = "../rat-core", features = ["alloc"] }
 bytes = { workspace = true }
 compio = { version = "0.19.2", default-features = false, features = ["net", "time", "polling"], optional = true }
 async-net = { version = "2", optional = true, default-features = false }
-async-io = { version = "2", optional = true, default-features = false }
+async-io = { workspace = true, optional = true }
 tokio = { version = "1", default-features = false, features = ["net", "time", "rt"], optional = true }
 
 # Optional native and GPU video codec backends.
@@ -56,5 +56,5 @@ tracing = { workspace = true, optional = true }
 windows = { version = "0.101", optional = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
 
 [dev-dependencies]
-futures-lite = "2"
-async-io = "2"
+futures-lite = { workspace = true }
+async-io = { workspace = true }

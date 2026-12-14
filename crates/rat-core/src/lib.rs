@@ -20,8 +20,8 @@
 //!
 //! The default build is `no_std` and does not require allocation. The `alloc` feature enables
 //! owned messages, codec contracts, and host abstractions. The `std` feature includes `alloc` and
-//! adds UDP and timer contracts. Codec contracts currently use owned `Vec` buffers and are not
-//! allocation-free.
+//! adds UDP and timer contracts. Encoder batches keep one packet inline and spill for larger
+//! batches; owned media payloads and decoded buffers can still allocate.
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_code)]
 #[cfg(feature = "alloc")]
@@ -37,6 +37,7 @@ pub mod input;
 pub mod io;
 pub mod protocol;
 pub mod security;
+pub mod transport;
 
 #[cfg(feature = "alloc")]
 pub type ErrorMessage = alloc::string::String;

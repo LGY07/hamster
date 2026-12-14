@@ -1,5 +1,0 @@
-#!/usr/bin/env sh
-set -eu
-bundle_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-export LD_LIBRARY_PATH="$bundle_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$bundle_dir/hamster-wheel" "$@"

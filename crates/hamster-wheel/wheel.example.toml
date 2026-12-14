@@ -1,6 +1,6 @@
-# Generate a ready-to-edit configuration with: wheel --generate-config [PATH]
+# Generate a ready-to-edit configuration with: wheel config generate [PATH]
 # Each generated configuration contains a fresh random key.
-# Validate it with: wheel --config PATH --check
+# Validate it with: wheel config check --config PATH
 # External program names are resolved through PATH.
 # Logs go to stderr. Set RUST_LOG to control filtering (default: info).
 # Example: RUST_LOG=wheel=debug,rat_session=info
@@ -38,3 +38,11 @@ touchscreen = true
 usb = true
 microphone = true
 privacy = true
+
+# Optional host transport capability limits; controller selects per-session policy.
+# Omit [stream] to allow CDG and RS (up to 32 data + 8 parity shards).
+[stream.transport_capabilities]
+cdg = true
+rs = true
+max_data_shards = 32
+max_parity_shards = 8

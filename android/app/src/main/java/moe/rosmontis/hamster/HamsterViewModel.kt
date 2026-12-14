@@ -26,6 +26,7 @@ data class ConnectionSettings(
     val usb: Boolean = true, val microphone: Boolean = false,
     val blackScreen: Boolean = false, val muteLocalAudio: Boolean = false,
     val strictPreset: Boolean = false,
+    val advanced: TransportSettings = TransportSettings(),
 ) {
     fun withAudioCodec(value: String): ConnectionSettings =
         copy(audioCodec = value, sampleRate = if (value == "opus") 48000 else sampleRate)
@@ -40,6 +41,10 @@ data class ConnectionSettings(
                 fps = json.getInt("fps"), bitrateKbps = json.getInt("bitrate_kbps"),
                 audioCodec = json.getString("audio_codec"),
                 strictPreset = json.optBoolean("strict_preset", false),
+                advanced = json.optJSONObject("transport")?.let(TransportSettings::fromJson)
+                    ?: TransportSettings.legacy(AdvancedStreamSettings.fromJson((json.optJSONObject("stream") ?: JSONObject()).apply {
+                        put("cdg_enabled", json.optBoolean("cdg_enabled", false))
+                    })),
                 sampleRate = json.optInt("sample_rate", 48000), channels = json.optInt("channels", 2),
                 keyboard = permissions?.optBoolean("keyboard", true) ?: true,
                 mouse = permissions?.optBoolean("mouse", true) ?: true,
@@ -57,6 +62,7 @@ data class ConnectionSettings(
         }
     }
     fun validationError(): String? = when {
+        advanced.validationError() != null -> advanced.validationError()
         audioCodec !in listOf("opus", "pcm_s16_le") -> "不支持的音频编码"
         sampleRate !in listOf(8000, 12000, 16000, 24000, 44100, 48000, 96000) -> "不支持的音频采样率"
         audioCodec == "opus" && sampleRate != 48000 -> "Opus 需要 48 kHz 采样率"
@@ -74,6 +80,7 @@ data class ConnectionSettings(
             .put("touchpad", touchpad).put("touchscreen", touchscreen).put("usb", usb)
             .put("microphone", microphone).put("privacy", blackScreen || muteLocalAudio))
         .put("privacy", JSONObject().put("black_screen", blackScreen).put("mute_local_audio", muteLocalAudio))
+        .put("transport", advanced.json())
         .put("encryption", "chacha20_poly1305").toString()
 }
 enum class PyroWavePolicy(val wire: String, val label: String, val description: String) {
@@ -130,6 +137,7 @@ class HamsterViewModel(application: Application) : AndroidViewModel(application)
         mediaCodecPolicy = MediaCodecPolicy.entries.firstOrNull { it.wire == preferences.getString("mediacodec_acceleration", "auto") }
             ?: MediaCodecPolicy.AUTO,
         settings = ConnectionSettings(
+        advanced = legacyAdvancedSettings(),
         codec = preferences.getString("codec", "av1") ?: "av1",
         audioCodec = preferences.getString("audio_codec", "opus") ?: "opus",
         strictPreset = preferences.getBoolean("strict_preset", false),
@@ -222,13 +230,18 @@ class HamsterViewModel(application: Application) : AndroidViewModel(application)
     init {
         probePyroWave()
         probeMediaCodec()
-        try { mutableState.update { it.copy(instances = instanceStore.load()) } }
+        try { mutableState.update { it.copy(instances = instanceStore.load(legacyAdvancedSettings())) } }
         catch (_: Exception) { showError("无法读取已保存的实例，请检查应用存储") }
     }
+    private fun legacyAdvancedSettings(): TransportSettings = runCatching {
+        preferences.getString("transport_defaults", null)?.let { TransportSettings.fromJson(JSONObject(it)) }
+            ?: TransportSettings.legacy(AdvancedStreamSettings.fromJson(JSONObject(preferences.getString("advanced_stream", "{}") ?: "{}")))
+    }.getOrDefault(TransportSettings())
     fun settings(value: ConnectionSettings) {
         if (value.validationError() == null) preferences.edit().putString("codec", value.codec).putInt("width", value.width)
             .putInt("height", value.height).putInt("fps", value.fps).putInt("bitrate_kbps", value.bitrateKbps).putString("audio_codec", value.audioCodec)
             .putInt("sample_rate", value.sampleRate).putInt("channels", value.channels)
+            .putString("transport_defaults", value.advanced.json().toString())
             .putBoolean("strict_preset", value.strictPreset)
             .putBoolean("keyboard", value.keyboard).putBoolean("mouse", value.mouse)
             .putBoolean("touchpad", value.touchpad).putBoolean("touchscreen", value.touchscreen)
@@ -327,7 +340,10 @@ class HamsterViewModel(application: Application) : AndroidViewModel(application)
             })
             session = created
             mutableState.update { it.copy(activeSettings = settings, activeName = name, streaming = true, scanning = false, format = null, backend = null, metrics = null, received = 0, retransmissions = 0, expired = 0) }
-            created.start(settings.request(), key.trim())
+            val advanced = settings.advanced
+            require(advanced.validationError() == null) { advanced.validationError() ?: "高级串流设置无效" }
+            val request = JSONObject(settings.request())
+            created.start(request.toString(), key.trim())
         } catch (error: LinkageError) { disconnect(); showError("无法载入手机架构的原生库：${error.message}") }
           catch (error: Exception) { disconnect(); showError(error.message ?: "连接失败") }
     }

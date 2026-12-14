@@ -55,7 +55,7 @@ impl<L: VideoEncoder, R: VideoEncoder> VideoEncoder for SelectedCodec<L, R> {
             Self::Right(c) => c.format(),
         }
     }
-    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
+    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<crate::codec::MediaPackets> {
         match self {
             Self::Left(c) => c.encode(frame),
             Self::Right(c) => c.encode(frame),
@@ -73,7 +73,7 @@ impl<L: VideoEncoder, R: VideoEncoder> VideoEncoder for SelectedCodec<L, R> {
             Self::Right(c) => c.request_keyframe(),
         }
     }
-    fn flush(&mut self) -> Result<Vec<MediaPacket>> {
+    fn flush(&mut self) -> Result<crate::codec::MediaPackets> {
         match self {
             Self::Left(c) => c.flush(),
             Self::Right(c) => c.flush(),
@@ -109,7 +109,7 @@ impl<L: AudioEncoder, R: AudioEncoder> AudioEncoder for SelectedCodec<L, R> {
             Self::Right(c) => c.format(),
         }
     }
-    fn encode(&mut self, timestamp_us: u64, samples: &[u8]) -> Result<Vec<MediaPacket>> {
+    fn encode(&mut self, timestamp_us: u64, samples: &[u8]) -> Result<crate::codec::MediaPackets> {
         match self {
             Self::Left(c) => c.encode(timestamp_us, samples),
             Self::Right(c) => c.encode(timestamp_us, samples),

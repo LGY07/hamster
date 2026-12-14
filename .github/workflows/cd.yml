@@ -103,8 +103,6 @@ jobs:
           } else {
             New-Item -ItemType Directory -Force dist/lib | Out-Null
             Copy-Item "$prefix/lib/*.so*" dist/lib/
-            Copy-Item .github/scripts/run-wheel.sh dist/run-wheel.sh
-            chmod +x dist/run-wheel.sh
           }
       - uses: actions/upload-artifact@v7.0.2
         with:

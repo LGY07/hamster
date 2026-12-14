@@ -236,8 +236,8 @@ impl<C: FfmpegVideoCodec> FfmpegEncoder<C> {
     pub fn is_hardware(&self) -> bool {
         self.hardware
     }
-    fn receive(&mut self) -> Result<Vec<MediaPacket>> {
-        let mut packets = Vec::new();
+    fn receive(&mut self) -> Result<rat_core::codec::MediaPackets> {
+        let mut packets = rat_core::codec::MediaPackets::new();
         loop {
             let mut packet = av::Packet::empty();
             match self.encoder.receive_packet(&mut packet) {
@@ -280,7 +280,7 @@ impl<C: FfmpegVideoCodec> VideoEncoder for FfmpegEncoder<C> {
         self.format.bitrate_kbps = bitrate_kbps;
         Ok(true)
     }
-    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
+    fn encode(&mut self, frame: RawVideoFrame<'_>) -> Result<rat_core::codec::MediaPackets> {
         if self.drained {
             return Err(Error::Backend("encoder already flushed".into()));
         }
@@ -315,9 +315,9 @@ impl<C: FfmpegVideoCodec> VideoEncoder for FfmpegEncoder<C> {
         self.force_keyframe = true;
         Ok(())
     }
-    fn flush(&mut self) -> Result<Vec<MediaPacket>> {
+    fn flush(&mut self) -> Result<rat_core::codec::MediaPackets> {
         if self.drained {
-            return Ok(Vec::new());
+            return Ok(rat_core::codec::MediaPackets::new());
         }
         self.encoder.send_eof().map_err(backend_error)?;
         self.drained = true;

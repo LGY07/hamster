@@ -2,6 +2,134 @@
 
 更新日期：2026-12-13。适用于整个工作区；历史记录与当前代码冲突时以代码和用户最新指令为准。
 
+
+
+
+## 实例编辑页面（2026-12-14，当前）
+
+- 实例与默认串流配置共用ConfigurationActions：右下角恢复按钮常显，有修改时保存勾在其上方出现。两个共用扩展悬浮按钮均为图标加文字，下方“默认”、上方“保存”。实例恢复当前全局ConnectionSettings但保留编辑中的endpoint及名称/密钥；全局恢复ConnectionSettings内置预设并保留endpoint。恢复只更新草稿，不即时保存，仍受未保存退出确认保护；两按钮留白、键盘避让及无障碍说明均保留。assembleDebug/lintDebug和diff检查通过，APK安装Success；日志configuration-restore-actions{,-install}.log；按钮文字版再次通过assembleDebug/lintDebug与diff检查并安装Success，日志configuration-action-labels{,-install}.log。未自动打开界面。
+
+- 默认串流配置同样使用进入时快照与本地草稿，不再随控件变化即时调用model.settings。仅有修改时显示右下角勾选FAB，校验成功后保存并返回设置；恢复原值隐藏。顶部返回、系统/预测返回及底部导航切换统一拦截未保存修改，确认放弃才执行原导航，继续编辑保留草稿。默认配置版本assembleDebug/lintDebug和diff检查通过，APK安装Success，日志defaults-dirty-save{,-install}.log；未自动打开界面。
+
+- 编辑实例保存改为右下角勾选FAB，基于本次进入时的名称/完整ConnectionSettings/密钥快照检测修改，无改动不显示，恢复原值后隐藏。保存复用原校验与错误反馈，成功后退出；表单底部留出FAB空间并避让键盘。返回箭头及系统/预测返回在有修改时弹放弃确认，继续编辑保留草稿；确认放弃才退出。assembleDebug/lintDebug及diff检查通过，APK安装Success，日志editor-dirty-save{,-install}.log；未自动打开界面测试。
+
+- 实例卡片三点菜单改为直接显示编辑、删除图标（48dp IconButton触控区域及无障碍说明）；点击卡片仍连接。删除图标只打开原确认弹窗，明确确认后才调用deleteInstance，取消/返回不删除。assembleDebug/lintDebug及diff检查通过，APK安装Success；日志instance-action-icons{,-install}.log，未自动打开界面。
+
+- 编辑已有实例改为独立全屏页面，带顶部返回导航，隐藏主导航栏。按用户后续要求，基础串流配置直接在编辑页默认展开，高级配置默认折叠，不再单独进入串流子页。保存成功返回实例列表；复用原字段、校验与保存逻辑，创建实例仍为原底部弹层。
+- 用户明确“不自然”指编辑页进退：编辑页改为300ms连续水平推入/退出，列表1/4宽视差，无透明度/延迟；编辑页始终处于列表上层，禁用尺寸补间。本版assembleDebug/lintDebug和安装Success，日志editor-navigation-motion{,-install}.log；未自动打开界面。编辑页预测返回提交后不再回弹到原位（取消手势仍恢复），其他页面保留原行为。固定主题surface背景；高级设置220ms从标题下方向下展开、向上收起，不叠加透明度，箭头同步旋转。标题和展开区置于同一Column，避免外层表单间距在动画首尾跳变，默认仍折叠。
+- 返回箭头与预测返回均从编辑页返回实例列表，编辑页支持滚动、键盘避让和平板内容宽度限制。未改用户保存的实例或密钥。
+
+- 验证：assembleDebug/lintDebug、git diff --check通过，新APK已安装到192.168.2.57:37003（Success）。未自动打开界面，未进行占屏交互测试。日志android/build/instance-editor-page{,-install}.log；基础配置直接展开后的assembleDebug/lintDebug及安装再次通过，日志instance-inline-stream{,-install}.log；动画版本assembleDebug/lintDebug与安装亦通过，日志instance-editor-animation{,-install}.log，未自动打开界面验证视觉效果。后续自然度修订版本assembleDebug/lintDebug与安装再次通过（Success），日志instance-animation-refine-final{,-install}.log。
+
+## RS 工作区复用与 Pyro 原生帧（2026-12-14，当前）
+
+- 用户要求实现数据路径分析中的前两项；不进行占屏场景测试。RS为每调用线程最多8种维度实例和40x1000字节分片工作区，短组/长组复用且重置补零；发送只为缓存校验结果拥有独立缓冲，恢复使用(buffer,present)接口，不再逐次分配已有片Vec/克隆校验片。接收准入、期限、协商和线格式不变。
+- Pyro CPU/GPU表面通路由JNI byte[]往返改为原生共享MediaPacket/Bytes的单次消费token。Kotlin仍为原3项队列；全局表仅短锁注册/取走，每会话最多8个未消费项。丢帧、拒收、关闭、finally与回调错误均释放；入队/清空串行，避免关闭竞态。解码和GPU提交在注册表锁外；旧byte[]独立调用入口保留并共用处理逻辑。MediaCodec/音频、CPU像素回传Java仍有复制。
+- 文档docs/DATA-PATH.zh-CN.md已同步。性能收益尚无整条桌面串流对照，不能将分配与复制减少当作实测延迟/帧率结论。
+
+- 最终验证：session 95 单元、12 三运行时协商、5 SDK、2 doctest，native 36 单元通过（原硬件项仍 ignored），含RS工作缓冲地址复用/缓存上限/尾片清零、native token配额/单次消费/共享载荷及真实CPU编码帧解码。相关crate指定Windows/USB/三运行时features all-targets严格Clippy通过；Windows Release、Android assembleDebug/lintDebug通过，APK安装到192.168.2.57:37003成功。无界面NativeSmoke PASS，新增CPU/GPU token JNI入口非法token拒绝及幂等释放检查。日志android/build/path-reuse-*。未做真实GPU表面完整串流或桌面性能前后对照；未启动主机或更改用户配置。
+
+## 批次 SBO 补齐（2026-12-14，当前，覆盖下方仅前三项状态）
+
+- 用户要求补齐先前候选，ACK/Android输入/编码输出批次现已实现。此前三项（RS缺片位图、共享重组位图、内联32字节缓存头）保留。
+- ACK维护表/快照/收包统一SmallVec<[AckRange;4]>，常见四区间内联，更多才堆分配、硬上限32。接收先ArrayVec<_,32>有界解码，33项直接拒绝；不将512字节固定数组放入Datagram撑大所有媒体变体。新增0/1/32项原Vec Postcard字节兼容及33项拒绝回归。
+- Android临时输入批次ArrayVec<_,4>，USB启用仍最多3条，否则4条；锁内取出、锁外发送，原顺序/合并/可靠预算/先注册通知语义保留。
+- rat-core::codec::MediaPackets为SmallVec<[MediaPacket;1]>，VideoEncoder::encode/flush和AudioEncoder::encode及所有组合/会话/FFmpeg/PyroWave/Opus/PCM/wheel通道已接入；单包内联，多包和flush仍可堆回退并保序。外部Rust编码扩展需迁移返回类型，Vec可collect；码流仍Bytes、解码结果仍Vec。协议v1线格式不变。smallvec/arrayvec统一workspace依赖，rat-core只在alloc启用smallvec。
+- 保持用户不占屏约束：未启动固定桌面场景或串流画面，使用后台合成帧编码/完整会话回环、构建及无界面JNI冒烟；未验证完整桌面工作流性能收益，不把分配消除解释成帧率或延迟改善。文档docs/DATA-PATH.zh-CN.md和PROTOCOL.zh-CN.md已更新。
+
+- 最终验证：session 94 单元、12 协商、5 SDK、2 doctest，native 35 单元及 core 批次/协议测试通过；backend/wheel 测试通过（硬件项按原设置 ignored）。相关 crate 的指定 Windows/USB/三运行时 features all-targets 严格 Clippy 通过，rat-core 无默认 feature 与 alloc-only 检查通过。Windows Release、Android assembleDebug/lintDebug 构建通过，APK 已安装，非 UI NativeSmoke PASS；git diff --check 通过。日志 android/build/sbo-batches-*。没有完整桌面性能前后对照结果。
+
+## 小缓冲优化与用户屏幕约束（2026-12-14，当前）
+
+- 用户明确要求测试不要抢占电脑屏幕。禁止自动打开覆盖/置顶桌面场景、切换前台或进行影响当前桌面的操作；改用不占屏的验证。两个stream对照脚本已加显式--allow-desktop-scene守卫，未来只有用户明确授权占屏才可使用，不能因允许ADB测试推定允许占屏。
+- 当前实现前三项SBO：legacy/protected共用FragmentMap（256片内联、超出堆位图），RS缺片u32位图，CachedMedia头[u8;32]+长度，载荷仍Bytes共享；未改ACK/输入批次或codec公共接口，未加依赖。接收准入仍按原count字节保守计费；协议、队列容量及期限不变。
+- session93单元、12协商、5 SDK、2 doctest及session/native/wheel严格Clippy通过，新增bit31/短组/257片恢复回归。Android assembleDebug/lintDebug和Windows Release构建通过，产物sbo-after.apk、sbo-after-wheel.exe。
+- 占屏整链路对照被用户中止，仅off组第0轮baseline完成（709回调、最大662ms、12次>100ms，0过期/音频欠载/丢块），没有可用前后对照，不宣称SBO性能改善或无回归。已停止自建node/场景/主机并清理临时凭据；后续只做不占屏验证。日志sbo-*，方法与限制tools/STREAM-SBO-AB.md。
+
+## 数据路径审计、USB共享窗口与组件对照（2026-12-14，当前）
+
+- async-channel/async-io/event-listener/futures-lite 统一到 workspace.dependencies；原调用点继承，保持std/race有效特性。完成实际工作流对照后，依用户要求移除 tachyonix/async-event 实验依赖、特性和适配层，保持 async-channel/event-listener。
+- 移除候选前最终session91单元/12协商/5 SDK/2 doctest、native36、wheel17单元/4主程序/7 CLI通过，默认/候选严格Clippy通过，Android构建/Lint/安装及NativeSmoke通过。候选移除后native35项、wheel17单元/4主程序/7 CLI及严格Clippy通过，Windows Release重建；Android assembleDebug/lintDebug通过，清理版APK已安装，实体NativeSmoke PASS。日志deps-removal-*。
+- 修复缓存由整帧复制改短序列化头+Bytes共享，单片补发再复制；RS发送片长度检查不再先生成一遍分片。Pyro全局表锁只查找Arc，每实例锁负责解码/GPU，销毁在表锁外；JNI及GPU回读/上传仍有大拷贝。审计见docs/DATA-PATH.zh-CN.md。
+- USB/输入/可靠控制现与媒体/RS/修复共享字节flight/CDG/pacer；MediaAck确认已接受可靠包，Ack(id)只结束消息重试，两者独立。背压拒收不确认，握手未限速时不登记flight。新增可靠子集在途/确认/丢失Stats，统一两处Stats汇总；callback媒体发送同时推进可靠发送避免互相等待。协议v1线布局不变但语义扩展，两端同步，文档已更新。全局可靠有序交付仍有队头阻塞。
+- Android输入按pending_inputs保留3/4条，USB最多28积压/每轮16，为控制保留4槽；wheel同样保留4槽。不代表端点隔离、文件吞吐或真实USB混合负载已验证。持续USB+视频测试只验证最终交付/顺序，组装期限2秒，不能用来证明150ms实时性。
+- 固定四秒动态桌面、HEVC20Mbps/1080p60/CDG开/FEC关/300ms组装、每轮20秒、约60Hz零位移真实JNI输入。两个单变量分别A/B/B/A，所有8轮0过期/0音频欠载或软件丢块。视频容量1队列async-channel渲染1020/1111，tachyonix1052/1132，主机平均核占比0.754/0.757，候选一次262ms长间隔；不支持默认替换。event-listener渲染974/1092，async-event1059/1098，Android平均CPU16.984/17.125秒；原实现首轮392ms、反向60ms，收益不稳定。真实无线/调度波动仍在，不宣称物理延迟、等画质、因果或整体无回归。
+- 历史对照仅替换视频容量1队列；音频1、原始帧force_send1、PCM3、设备/USB64维持原实现，不能外推这些容量。当时async-event用generation保留先注册后排空及取消语义，现已随实验清理。历史对照脚本/夹具/表格tools/STREAM-COMPONENTS-AB.md、tools/stream-components-ab.cjs，原始日志android/build/components-*；独立channel-bench源码已移除，不作替换依据。
+
+## 公共数据路径与调度重构（2026-12-14，当前）
+
+- 新增 rat-session scheduling.rs：上下行各自共享同一套调度策略；普通和 callback 会话共用有界每轨 FIFO、补发选择与 send_queued_media。视频每轮1片、音频最多8片；每轨补发最多64片，与原始媒体隔次调度。原始队列视频2帧/音频各3帧，总载荷32MiB；同轨保持编码顺序，满时错误，不静默丢依赖帧。
+- submit_packet 收敛认证发送后的 flight登记/错误撤回、pacing债务、缓冲回收与统计；RS校验计入CDG供给字节，避免应用受限误判。CDG关闭时原始片/校验/补发/可靠数据仍共享固定速率；固定速率允许最多4 MTU迟醒追赶，CDG保留100us。修复Windows粗计时器让四片PCM跨58ms、超过40ms组装期限的回归，麦克风Opus/PCM均通过。
+- 音频组装、NACK可行性及发送缓存统一min(协商期限,40ms)，视频仍协商期限；缓存视频32帧/音频各16帧，共享32MiB且不因帧数挤掉其他轨。发送取消保留Bytes共享任务，RAII释放busy/撤回未完成flight，后续tick续传；可能发生新序号同片重试，不承诺网络仅一次。普通与callback接收等待结合公共发送期限，避免队列续传被旧20ms轮询拖慢。
+- 可靠窗口内按控制/输入/USB分类轮转，与媒体交替获得发送机会，发送批次最多4条且受公共pacer。全局可靠ID/有序交付仍保留，因此USB丢失仍可阻塞后续输入交付；可靠USB尚未接入媒体ACK flight/CDG交付反馈，不能称所有流量统一拥塞窗口。Android应用输入/USB生产预算保留原3/4条上限。ACK/恢复/时钟允许抢先但计pacing债务。协议仍v1，线格式未改；详情docs/DATA-PATH.zh-CN.md及协议末节。
+- 最终session86单元、12三运行时协商、5 SDK、2 doctest通过；native35通过，硬件1 ignored；wheel17单元/4主程序/7 CLI通过、9硬件ignored。session/native/wheel指定features严格Clippy通过；Android assembleDebug/lintDebug通过，安装192.168.2.57:37003，NativeSmoke PASS；Windows windows,usbip-win2,wayland Release已构建并实测。实机播放后补修callback补发完成期间队列过期清理误删下一项的竞态，新增回归，最终两端重新构建/安装及NativeSmoke通过；上述播放为该收尾前记录，不冒充收尾后性能测量。日志path-refactor-{session-final,tests,clippy,android,wheel,wheel-tests,smoke}.log。
+- 实机HEVC20Mbps各20秒：LAN首轮865回调/0过期、最大294.897ms、7次>100ms、音频2欠载/0丢；LAN重复963回调/0过期、最大222.388ms、8次>100ms、音频0欠载/0丢。PyroWave300Mbps20秒754 GPU提交/0过期、最大62.479ms、0次>100ms、音频0欠载/0丢。非固定桌面/无线短测，不能证明无回归或等画质；跨端误差首轮402ms，不拿均值证明物理延迟。
+- 模拟每方向40ms±5ms/1%丢包/30Mbps/seed17、HEVC20Mbps/RS8+2/300ms组装：20秒526回调/15过期、最长983.914ms、33次>100ms/超额5013.461ms、音频33欠载/0丢。仍明显不流畅，不把passed=true解释为质量合格。下一步重点仍是大关键帧预算、参考链恢复、可靠独立通道/USB统一flight和受控网络对照；本轮未宣称FEC/CDG已解决丢包观看。
+- 本地120×64KB认证UDP微基准：legacy109.584/82.025ms，新排序FEC关94.624/92.056ms，RS139.448/127.651ms，0过期/拒收；不是完整调度/编码/显示基准，不能称无回归。临时随机配置/密钥及24810主机/24820代理已清理，平板返回MainActivity，用户wheel.toml与实例未改。实机与perf日志path-refactor-{lan,lan-repeat,lan-pyro,impaired,local-perf}.log。
+
+## 丢包继续优化（2026-12-14，当前，撤回上一节观看收益结论）
+
+- 用户澄清此前没有一次丢包观看良好，可能看成无丢包组；不得把前轮回调数+17.5%解释为流畅改善。继续实现低排队稀疏丢包观测：max(8 SRTT,1秒)聚合确认/判丢字节，至少8 MSS确认、丢字节≤3%、周期最低RTT≤baseline+max(2×probe_queue_budget_ms,10ms)时不反复减半；排队/较高丢包/证据不足仍原乘数退让，flight超时及反馈黑洞不豁免。保留延迟控制，不是BBR，也未验证公平性/真实带宽骤降。
+- 修复NACK把尚未发送的尾片误当丢失：仅请求数据高水位前空洞，见同轨后继帧才请求前帧尾部；空请求不耗重试额度。音频等待=min(协商期限,40ms)，避免视频300ms期限造成音频突发积压。新增本地回调/GPU提交最大间隔、>100ms次数及超出100ms累积时间，不是物理屏幕冻结，未计首帧之前或末尾之后等待。
+- session80单元、12三运行时协商、5 SDK、2 doctest通过，session/native严格Clippy通过；同步Android assembleDebug/lintDebug通过并安装，Windows wheel Release已构建。测试期间工作区CLI另有并发变更，最终启动使用--config，未改该工作。
+- 同HEVC20Mbps、20秒、代理每方向40ms/5ms抖动/1%丢包/30Mbps/seed17、组装300ms：中间版RS535回调、最长773ms、35次>100ms、音频欠载27但软件丢109；最终音频修正版RS380回调、17过期、最长558.585ms、48次>100ms/超额6048.769ms、音频欠载55/软件丢1。场景无线及桌面非固定，不能称视频稳定改善，仍明显不流畅。中间版FEC关126回调/最长3155ms；RS与关闭差异不能代替同画质固定场景测试。日志loss-{aware,observe,final,audio}-*。
+- 最终局域网20秒HEVC：1036提交/936回调、0过期、音频0欠载/0丢块，最大回调间隔122.507ms、7次>100ms/超额62.448ms。capture→callback均值62.354ms，误差3.896ms，非物理屏幕延迟；没有同一固定画面的改前A/B，不能宣称无回归。下一步需继续大关键帧预算/参考链恢复、带宽阶跃与受控动态画面；不能把passed=true门槛当播放合格。
+
+## FEC 交替复测（2026-12-14，覆盖上一轮单次负面结论）
+
+- 按用户观看反馈重测，同HEVC/20Mbps/20秒、重组300ms，代理每方向40ms延迟、5ms抖动、1%丢包、30Mbps、seed17，顺序关/RS8+2/RS8+2/关；四轮有效会话全部passed=true。渲染回调分别238/275/310/260，视频提交261/302/348/287，过期计数14/36/17/9，音频欠载224/210/213/223，音频软件丢块7/19/10/4。RS平均回调292.5，关闭249，约+17.5%；音频欠载略少但软件丢块更多。支持RS在该丢包场景有播放收益，撤回依据上一轮单次短测认定无收益的判断；不宣称等画质或冻结已解决。
+- expired_frames混合轨道并包含跳过的序号，不等同视频停顿次数；未测连续显示间隔/最长冻结、同一固定动态画面、等质量或Tailscale。跨端最大值含启动及较大时钟误差，不作为物理延迟证据。seed相同不保证不同发包节奏下丢相同的媒体片。
+- 最初因并发更新wheel CLI为run子命令，旧--config调用未启动主机，产生的连接失败不纳入对照；修正run --config后四份日志已覆盖为有效结果。日志android/build/fec-ab-{off-1,rs-1,rs-2,off-2}.log及对应proxy，汇总fec-ab-summary.json。未改传输算法/用户配置，临时测试主机、代理和随机密钥已清理，平板恢复MainActivity。
+
+## wheel 子命令与服务管理（2026-12-14，当前）
+
+- 按用户最新要求，CLI 无参数默认前台运行（当前目录 wheel.toml），支持顶层 --config/-c，不提供 run 子命令；config generate/check、driver install/status usbip、service install/uninstall/start/stop/status 保持显式子命令，旧顶层模式参数移除。Linux 服务启动命令同步去掉 run。按用户明确要求删除旧启动脚本，并移除发布流程中的复制及 chmod 步骤。
+- Linux 仅 systemd 用户服务，graphical-session.target 启停，直接启动绝对路径可执行文件；不使用系统服务、sudo、linger 或 OpenRC。Windows 为 LocalSystem 原生 SCM 管理进程，在活动控制台用户 token 下启动桌面代理；未登录等待、会话切换回收、代理退出后重试，命名事件优雅退出、Job Object 在管理进程异常退出时回收代理。不支持 RDP 多会话、安全桌面串流；SCM RUNNING 不代表已串流。安装不立即启动，不覆盖已有服务；卸载前须停止，不删除配置/日志。详见 wheel README。
+- 缺失配置报实际绝对路径及 config generate / --config 提示；读取权限不足、目录、非 UTF-8 分别给出说明，不自动创建凭据。驱动 status 仅检查前提条件，不开监听或导入设备。
+- 验证：独立临时测试工程用配置/采集替身检查真实 CLI/服务/配置读取模块，7 项测试及 all-targets 严格 Clippy --no-deps 通过；Windows API 类型已检查，Linux unit 生成/转义测试在 Windows 运行。rustfmt 与 diff --check 通过。这不是完整 wheel 编译/CLI 集成测试，也未做真实 SCM/systemd 安装、登录切换、停止清理或 Linux 实机验证。
+- 继续遵守 wheel 暂不构建：未生成/部署 wheel 主机程序，未安装/启动服务、修改运行主机、用户 TOML、凭据或平板。源码依赖仅扩展已存在 windows-sys 的服务等 API features；工作区原有 Cargo.lock 改动保留。后续需获准构建 wheel 后执行完整测试及两平台服务实机验证。
+
+## 期限恢复与可靠窗口（2026-12-14，当前，覆盖下方停等/无 NACK 记录）
+
+- 本轮用户授权构建最新版 wheel、安装 Android 并实机测试，旧“wheel 暂不构建”限制失效。视频/系统音频/麦克风重组额度分别 64/32/32，共享 32 MiB 预留上限；期限仍按协商设置。完整关键帧等待至少 20 ms 乱序宽限后可越过残缺参考链；关键帧请求限频 max(100 ms,2×探测 RTT)。
+- 追加 v1 Datagram8 MediaNack(track,frame,missing,remaining_ms)，每帧最多两轮、每请求最多64片，先等乱序/RS，剩余期限不足 RTT+5 ms 不请求。整帧全丢暂无片数元数据，不请求。发送缓存最多64帧/32 MiB/协商期限，补发队列128，按请求剩余期限与缓存期限双重淘汰；每tick最多四片，共享flight/CDG/pacer、新认证序号，真实丢包仍退让。retransmissions现在混合控制重试和媒体补发，不能当补发成功数。
+- 可靠控制改32条窗口，接收有界乱序缓存并按序交付，独立ACK，保留应用背压与USB/输入顺序。初始RTO80ms，Karn采样、SRTT/RTTVAR自适应40ms..2s、指数重试退避，首次发送5秒截止。CDG黑洞超时改max(4 SRTT,500ms)，真实丢包减半及固定协商RS保持；未实现自适应FEC，未完成带宽阶跃/公平性优化。
+- 最终session76单元、12三运行时协商、5 SDK、2 doctest通过；native35通过/硬件1 ignored，session/native严格Clippy通过。Android assembleDebug/lintDebug通过，已安装192.168.2.57:37003；NativeSmoke PASS。wheel Windows windows,usbip-win2,wayland Release成功构建并用于以下测试。构建后工作区另有服务模块并发变化，后续wheel检查以最新日志为准，不覆盖该工作。
+- 实机15秒HEVC局域网20Mbps：660提交/596渲染回调、0过期、音频0欠载/0丢块；PyroWave默认码率：520 GPU提交、0过期、音频0欠载/0丢块。跨端时钟误差HEVC171.382ms、Pyro9.688ms；不能用跨端均值宣称真实屏幕延迟或无回归。尚无修改前相同固定画面的桌面A/B。
+- 代理每方向40ms延迟、5ms抖动、1%丢包、30Mbps、seed17，接收期限300ms：HEVC关闭FEC为228提交/203回调、8过期、音频145欠载/9丢块；RS8+2为123/113、20过期、136欠载/11丢块，均仅达到播放通过门槛，不能写成流畅。CDG随机丢包反复减窗，关闭FEC轮目标曾降至约1.3Mbps；RS没有改善该短测，不能推荐开启或宣称高RTT吞吐问题解决。非受控无线/桌面顺序短测，非等画质A/B。
+- 本地120×64KB认证UDP微基准：legacy76.581/70.014ms，新排序FEC关80.341/78.657ms，RS8+2为111.351/108.786ms，0过期/拒收；新增缓存有额外开销，不宣称无性能回归。日志android/build/transport-next-{session-final,final-tests,clippy-final,android,wheel,lan-hevc,lan-pyro,impaired-hevc,impaired-rs,local-perf,smoke}.log。协议文档已同步。代理支持显式--bind局域网IP，默认仍回环。
+- 本轮随机临时配置/密钥、24810测试主机及24820代理已清理，平板恢复MainActivity；用户wheel.toml、已保存实例/密钥均未改。未实测Tailscale/DERP、长期稳定性、物理显示延迟或可靠USB吞吐。
+
+## 统一传输协商、RS 与实例配置（2026-12-14，当前，覆盖下方 XOR/v2 记录）
+
+- 按用户要求 VERSION 恢复为 1，Release 前继续调整开发期线格式；不实现旧构建迁移兼容，双方需同步更新。rat-core::transport 提供 TransportConfig（downlink/uplink）、DirectionConfig、CongestionAlgorithm（Off/Cdg）、FecConfig（Off/Rs）、CdgParameters、TransportCapabilities。SessionBuilder::transport_config 选择本次会话策略，HostBuilder::transport_capabilities 限制支持算法及 RS 上限，negotiated().transport 暴露最终结果。
+- Capabilities 公布算法/RS 上限，Selection 携带两方向策略，主机严格验证，Ready 确认原请求；普通和 callback 路径均在媒体发送前应用。不支持参数拒绝，不静默回退；不写远端 TOML。默认下行 CDG 开、上行 CDG 关、双向 FEC 关、重组 150 ms；重组配置作用于对应接收端，CDG 参数作用于对应发送端。旧 stream_config/enable_cdg 暂保留为底层兼容接口，协商策略优先。
+- XOR 替换为 reed-solomon-erasure 6 / GF(256) 系统 RS 独立 fec.rs。每组 4..32 数据片、1..8 校验片，1000 字节，尾组用实际数据片数、尾片补零。每组计算一次全部校验并缓存；ProtectedMedia 增加 parity_shards，校验 index=组序号×校验数+组内序号。认证后先核对协商 FEC 再恢复；单分片允许省略校验。校验计入 flight/CDG/pacing、恢复不伪造 ACK。排序/期限/关键帧恢复保持独立；无 NACK/选择性重传或自适应冗余。
+- Android 实例“串流设置→高级配置”按下行（视频/系统音频）与上行（麦克风）切换，配置 CDG、RS 数据/校验数、组装期限；默认配置采用同结构，只复制到新实例。实例持久化/请求增加 transport，旧全局或 stream 配置迁移：保留接收期限及上行 CDG 参数，旧 XOR 不自动开启 RS。主机 wheel 移除连接后强制启用 CDG，编码预算扣除 RS；TOML 示例改为可缺省 [stream.transport_capabilities]。
+- 启用默认 CDG 暴露 compio 短超时取消 recv 吞媒体包；已将持久接收放在 CompioUdpSocket 后端，保留挂起 recv_from 和缓冲，交付时复制，不改普通 Transport 的 Send 属性。定向取消后恰好交付一次测试与三运行时 callback 测试通过；每个 compio socket 使用 64 KiB 接收缓冲，不增加线程。
+- 最终 Release：session 72 单元通过/1 手动 perf ignored，三运行时协商 12、SDK 5、doctest 2；native 35 单元通过/硬件 1 ignored。RS 覆盖任意双数据/校验缺失、超过冗余失败、认证线格式乱序/尾组恢复；协商覆盖双向应用与能力拒绝。core no_std check、session/native/backend all-targets 指定 features 严格 Clippy --no-deps 通过；Android assembleDebug/lintDebug 通过，日志 transport-rs-{final-tests,clippy-final,android-final}.log、transport-compio-receive.log、transport-core-nostd.log。
+- 本地认证 UDP 微基准 120×64 KB、逐包发送接收、无 pacing/编码/显示：legacy 71.265/71.509 ms，新排序/FEC关闭 75.786/75.334 ms，RS 8+2 107.801/104.767 ms，均 0 过期/拒收。RS 有额外开销，不能称无性能回归或等同屏幕延迟；日志 transport-rs-local-perf.log。未做完整本地桌面→平板 A/B 或 Tailscale 实测。
+- APK android/app/build/outputs/apk/debug/app-debug.apk 已生成，未安装。继续遵守 wheel 暂不构建：仅修改主机源码/示例，未构建/部署主机；运行 wheel、用户 TOML、凭据、已保存实例与设备状态未通过工具修改。要验证下行配置需后续同步主机；旧开发期 v1 也不能直接与本次 APK 配对。
+
+## Android 每实例串流配置（2026-12-14，当前）
+
+- 创建实例只填写名称、地址和密钥（保留局域网发现）；创建时复制默认串流配置。编辑实例通过“串流设置”子页面调整基础配置，并展开高级配置（CDG、FEC、重组期限），返回后保存实例才提交。
+- 原独立全局高级页面合并进“默认串流配置”的高级展开区域。ConnectionSettings 持有 advanced，实例序列化及连接请求均使用各自配置；默认设置只影响后续新建实例。
+- 旧实例缺少 stream 时复制原全局高级配置并保存快照，保持原连接行为；后续修改默认值不会影响已有实例。Android assembleDebug/lintDebug 通过，日志 android/build/instance-stream-settings-build.log；未安装、未做实机 UI 测试，wheel 未构建。
+- RS、统一传输算法配置/会话协商及协议恢复为 1 仍待落实；目前底层仍是上一轮 XOR/VERSION=2，不把本次 UI 调整解释为已实现这些协议要求。
+
+## 本地传输配置、媒体恢复与回环模拟（2026-12-14，当前）
+
+- rat-session SessionBuilder/HostBuilder 新增 stream_config(StreamConfig)，普通与 callback 路径均接入。重组超时默认 150 ms（1..10000）；CDG 参数可配置且默认退让乘数必须小于 1。Android 设置新增“高级串流设置”，本机全实例共享、重连生效，默认不上行启用 CDG；不远程修改 wheel。wheel 新增可缺省 [stream]/[stream.cdg]，示例已更新，不改用户 wheel.toml。
+- 协议升级 VERSION=2；能力/选择阶段拒绝旧版本，两端须同步更新。新 ProtectedMedia 使用每轨独立发送序号和显式 track/total/group/index/parity。默认 8 数据分片 + 1 XOR 校验，每组最多恢复一个缺包（不是 Reed–Solomon，两包丢失不能恢复）；group=0 可关闭，4..32 可配置。校验分片先认证、计入媒体 flight/CDG/pacer，FEC 恢复不伪造 ACK、不隐藏原始丢包；wheel 视频预算扣除 FEC 开销。
+- 每轨独立顺序交付，缺帧/残帧按本地期限放弃；旧帧不能复活或逆序覆盖。视频不可恢复损失后停止交付预测帧，遇关键帧恢复；RequestKeyframe 合并、最多每 500 ms 请求一次并受可靠队列预算限制。PyroWave 每帧 keyframe 可自然恢复。最多 8 个媒体重组，数据/位图/校验预留受 32 MiB 上限。新增 FEC、迟到分片、视频不连续统计。
+- CDG 增加有界带宽探测：非应用受限、非慢启动、低梯度/低排队且距退让至少 max(4 RTT,500 ms) 时尝试；每次最多增窗 10%，且不超过 rate×5 ms 默认预算；默认探测间隔 1000 ms。下一轮若交付速率无 >2% 收益或排队增长则回退，真实丢包取消探测再减窗。仍是 CDG 启发式，不是 BBR，不保证真实队列精度或高 RTT 最优恢复；尚无端到端带宽阶跃/公平性结果。
+- Release：session 68 单元通过（另 1 手动性能 ignored）、三运行时协商 12、SDK 5、doctest 2 通过；native 34 单元通过，硬件 1 ignored。session/native all-targets 严格 Clippy --no-deps 通过；Android assembleDebug/lintDebug 通过。日志 android/build/recovery-{tests,session-all,clippy,android-final}.log。
+- 本地认证 UDP 微基准：120×64 KB、同进程逐包发送/接收、无 pacing/编码/显示；旧路径两轮 77.411/78.435 ms，新顺序路径关闭 FEC 82.044/80.685 ms，8+1 FEC 96.944/101.540 ms，均 0 过期/拒收。存在额外开销，不能写成“无性能回归”，也不能将它换算真实屏幕延迟。日志 recovery-local-perf-final.log。完整桌面→平板本地显示 A/B 尚未进行。
+- 固定种子分片模拟（50 ms 传播与 0..14 ms 抖动）：无主动丢包 40/40，随机场景丢 10 分片仍 40/40，三连丢突发 36/40、4 过期，内存释放归零；recover 计数也可能包含校验先到时提前恢复迟到分片，不能解释为全是实际网络丢失恢复。日志 recovery-simulation.log。
+- tools/network-sim.mjs 是仅绑定 127.0.0.1 的有界双向 UDP 代理，可配上下行延迟/抖动/丢包/带宽/队列/突发丢包与种子。tools/network-sim-test.mjs 双向 echo 与延迟验证通过（54.35 ms）；用法 tools/NETWORK-SIM.md。代理未做完整带视频会话的网络阶跃实验，不能替代 Wi-Fi MAC/DERP/TCP/显示测试。
+- 用户此前明确 wheel 暂不构建，继续遵守：本轮未构建/部署 wheel，未安装或连接平板、未改凭据/保存实例/运行主机。同步 APK 为 android/app/build/outputs/apk/debug/app-debug.apk，不能与当前旧 v1 主机直接配对；端到端硬件回归需后续同步主机。尚未实现媒体 NACK/选择性重传或多缺包 FEC。
+
 ## 每设备 USB 异步队列（2026-12-14，当前）
 
 - android/native SessionUsb 的 UsbRelay 由单一 FIFO 改为每设备 FIFO，轮转设备公平推进；某设备 WouldBlock 保留其队首并尝试其他设备，所有设备都无进展后才等待完成事件。每轮最多 32 次尝试，不增加线程或独立网络发包器。同设备 Request/Data 顺序与配置屏障保持不变，尚未实现端点级队列隔离或取消请求越过同设备屏障。

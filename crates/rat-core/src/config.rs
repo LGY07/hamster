@@ -66,6 +66,7 @@ impl Config {
         self.validate()?;
         let offer = Offer {
             version: VERSION,
+            transport: Default::default(),
             encryption: self.encryption,
             video_codecs: installed_codecs,
             video: self.video.clone(),

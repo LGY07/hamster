@@ -55,7 +55,7 @@ impl<C: Kind> VideoEncoder for NoEncoder<C> {
     fn format(&self) -> &VideoFormat {
         &self.format
     }
-    fn encode(&mut self, _: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
+    fn encode(&mut self, _: RawVideoFrame<'_>) -> Result<rat_core::codec::MediaPackets> {
         Err(Error::Unsupported(
             "Android client does not encode video".into(),
         ))
@@ -63,7 +63,7 @@ impl<C: Kind> VideoEncoder for NoEncoder<C> {
     fn request_keyframe(&mut self) -> Result<()> {
         Ok(())
     }
-    fn flush(&mut self) -> Result<Vec<MediaPacket>> {
-        Ok(Vec::new())
+    fn flush(&mut self) -> Result<rat_core::codec::MediaPackets> {
+        Ok(rat_core::codec::MediaPackets::new())
     }
 }

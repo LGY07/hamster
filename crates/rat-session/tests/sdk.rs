@@ -42,6 +42,7 @@ use std::time::Duration;
 fn offer() -> Offer {
     Offer {
         version: VERSION,
+        transport: Default::default(),
         encryption: rat_core::config::Encryption::Chacha20Poly1305,
         video_codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
         video: VideoFormat {

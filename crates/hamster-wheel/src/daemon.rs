@@ -32,9 +32,13 @@ use std::{
 
 /// Run on a compio runtime until Ctrl-C or SIGTERM; one authenticated controller at a time.
 pub async fn run(config: Config) -> Result<()> {
+    run_with_shutdown(config, shutdown_signal()?).await
+}
+
+/// Service-owned shutdown uses the same cleanup path as process signals.
+pub async fn run_with_shutdown(config: Config, stop: Receiver<()>) -> Result<()> {
     config.validate()?;
     let kind = backend::resolve()?;
-    let stop = shutdown_signal()?;
     tracing::info!(backend = ?kind, "starting wheel on compio");
     match kind {
         #[cfg(all(target_os = "windows", feature = "windows"))]
@@ -43,7 +47,7 @@ pub async fn run(config: Config) -> Result<()> {
                 && hamster_device::usbip::UsbIpBridge::system()?.is_none()
             {
                 tracing::warn!(
-                    "USB forwarding unavailable: enable the usbip-win2 build feature and install the driver/client with hamster-wheel --install-usb-driver, then restart wheel"
+                    "USB forwarding unavailable: enable the usbip-win2 build feature and install the driver/client with hamster-wheel driver install usbip, then restart wheel"
                 );
             }
             let gpu = backend::windows::select_capture_gpu()?;
@@ -128,6 +132,7 @@ async fn accept<B: PlatformBackend + 'static>(
         },
     };
     let listener = HostBuilder::new(host)
+        .stream_config(config.stream)
         .video(Backends(
             Backends(
                 backend.video_backend::<Hevc>(),
@@ -319,13 +324,6 @@ async fn drive<
     let format = session.negotiated().video.clone();
     let (mut io, mut codecs) = session.into_parts();
     let capture_origin = io.clock_origin();
-    // Reserve room for audio and protocol overhead; user video bitrate is the ceiling.
-    let max_wire_bps = u64::from(format.bitrate_kbps) * 1120 + 2_000_000;
-    io.enable_cdg(rat_session::congestion::CdgConfig {
-        min_bitrate_bps: max_wire_bps.min(256_000),
-        initial_bitrate_bps: max_wire_bps,
-        max_bitrate_bps: max_wire_bps,
-    })?;
     let video_budget = Arc::new(AtomicU64::new(u64::from(format.bitrate_kbps)));
     let encode_budget = video_budget.clone();
     let mut audio_encoder = codecs.take_audio_encoder()?;
@@ -477,20 +475,33 @@ async fn drive<
         enum Tick {
             Message(Result<Option<Message>>),
             Usb(std::result::Result<UsbMessage, async_channel::RecvError>),
-            Packets(
-                std::result::Result<Vec<rat_core::protocol::MediaPacket>, async_channel::RecvError>,
-            ),
+            Packets(std::result::Result<rat_core::codec::MediaPackets, async_channel::RecvError>),
         }
         loop {
-            if let Some(cdg) = io.stats().cdg {
-                let reserve = (cdg.target_bitrate_bps / 10).min(2_000_000);
-                let target = (cdg.target_bitrate_bps * 90 / 100).saturating_sub(reserve) / 1000;
+            {
+                let cdg = io.stats().cdg;
+                let wire_rate = cdg.map_or(u64::from(format.bitrate_kbps) * 1000, |c| {
+                    c.target_bitrate_bps
+                });
+                let reserve = if cdg.is_some() {
+                    (wire_rate / 10).min(2_000_000)
+                } else {
+                    0
+                };
+                // RS consumes the same pacing budget even with congestion control disabled.
+                let group = u64::from(io.stream_config().fec_group_size);
+                let data_rate = if group == 0 {
+                    wire_rate
+                } else {
+                    wire_rate * group / (group + u64::from(io.stream_config().fec_parity_shards))
+                };
+                let target = (data_rate * 90 / 100).saturating_sub(reserve) / 1000;
                 video_budget.store(
-                    target.clamp(64, u64::from(io.negotiated().video.bitrate_kbps)),
+                    target.clamp(64, u64::from(format.bitrate_kbps)),
                     Ordering::Relaxed,
                 );
             }
-            let usb_capacity = io.pending_controls() < 32;
+            let usb_capacity = io.pending_controls() < 28;
             let tick = future::race(
                 future::race(
                     async { Tick::Message(io.poll(Duration::from_millis(10)).await) },

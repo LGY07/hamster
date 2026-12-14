@@ -22,17 +22,20 @@ test-compio = ["rat-backend/compio"]
 test-ffmpeg = ["rat-backend/ffmpeg"]
 
 [dependencies]
+smallvec = { workspace = true, features = ["serde"] }
+arrayvec = { workspace = true, features = ["serde"] }
+reed-solomon-erasure = { version = "6", default-features = false, features = ["std"] }
 rat-core = { path = "../rat-core", features = ["std"] }
 bytes = { workspace = true }
 serde = { workspace = true }
 postcard = { workspace = true }
 getrandom = { version = "0.4", default-features = false }
-mdns-sd = { version = "0.22", default-features = false }
+mdns-sd = { version = "0.23", default-features = false }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 rat-backend = { path = "../rat-backend", features = ["async-net"] }
-futures-lite = "2"
+futures-lite = { workspace = true }
 
 postcard = { workspace = true, features = ["alloc"] }
 tokio = { version = "1", default-features = false, features = ["net", "time", "rt"] }

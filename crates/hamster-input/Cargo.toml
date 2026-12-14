@@ -13,10 +13,10 @@ categories = ["hardware-support", "os"]
 
 [dependencies]
 rat-core = { path = "../rat-core", features = ["std"] }
-async-channel = { version = "2", default-features = false, features = ["std"] }
-async-io = { version = "2", default-features = false }
+async-channel = { workspace = true }
+async-io = { workspace = true }
 blocking = "1"
-futures-lite = { version = "2", default-features = false, features = ["std", "race"] }
+futures-lite = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 nusb = { version = "0.2.9", default-features = false, features = ["smol"] }
 
@@ -28,8 +28,8 @@ windows-sys = { version = "0.101.0", default-features = false, features = ["Win3
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { version = "0.22.4", default-features = false }
-serde_json = { workspace = true }
+serde_json = "1"
 serde = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+serde_json = "1"

@@ -102,7 +102,7 @@ pub struct CallbackSession<S: Security, U: UdpSocket> {
     id: SessionId,
     token_id: crate::security::TokenId,
     peer: PeerSocket<U>,
-    negotiated: Negotiated,
+    negotiated: Rc<Negotiated>,
     alive: Rc<Cell<bool>>,
     send: transport::SharedSend<S::Cipher>,
     status: Rc<SessionStatus>,
@@ -152,21 +152,19 @@ impl<S: Security, U: UdpSocket> CallbackSession<S, U> {
             } else {
                 2000
             };
-            let media = transport::EncodedMedia::new(&packet)?;
-            let id = tx.state().reserve_media(media.len())?;
-            let started = Instant::now();
-            for index in 0..media.count() {
+            let id = tx.state().enqueue_media(&packet, bitrate)?;
+            while tx.view().media_pending(packet.track, id) {
                 self.check_ready()?;
-                while !tx.state().media_can_send() {
-                    self.check_ready()?;
-                    U::Timer::sleep(Duration::from_millis(2)).await;
+                transport::send_retry(&self.peer, &mut tx).await?;
+                if !transport::send_queued_media(&self.peer, &mut tx).await? {
+                    let wait = tx
+                        .state()
+                        .pacing_deadline()
+                        .map(|at| at.saturating_duration_since(Instant::now()))
+                        .unwrap_or(Duration::from_millis(1))
+                        .clamp(Duration::from_micros(100), Duration::from_millis(1));
+                    U::Timer::sleep(wait).await;
                 }
-                transport::send_media_fragment(&self.peer, &mut tx, &media, id, index).await?;
-                let target = tx
-                    .state()
-                    .pacing_deadline()
-                    .unwrap_or_else(|| started + media.pacing_duration(index + 1, bitrate));
-                U::Timer::sleep(target.saturating_duration_since(Instant::now())).await;
             }
             Ok(())
         } else {
@@ -291,6 +289,7 @@ pub struct CallbackListener<V: VideoCodecBackend, A: AudioCodecBackend, S: Secur
     capabilities: Capabilities,
     policies: Vec<(crate::security::TokenId, Permissions)>,
     limits: ListenerLimits,
+    stream: transport::StreamConfig,
     peers: HashMap<SocketAddr, Peer<V, A, S, U>>,
     next_id: u64,
     reserved: usize,
@@ -309,8 +308,9 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
         security: S,
         capabilities: Capabilities,
         policies: Vec<(crate::security::TokenId, Permissions)>,
-        limits: ListenerLimits,
+        policy: (ListenerLimits, transport::StreamConfig),
     ) -> Result<Self> {
+        let (limits, stream) = policy;
         if limits.sessions == 0
             || limits.handshakes == 0
             || limits.sessions > 1024
@@ -329,6 +329,7 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
             capabilities,
             policies,
             limits,
+            stream,
             peers: HashMap::new(),
             next_id: 0,
             reserved: 0,
@@ -361,12 +362,11 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
         loop {
             self.maintain(&mut callback).await;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match U::Timer::timeout(
-                remaining.min(Duration::from_millis(20)),
-                self.receive.next(),
-            )
-            .await
-            {
+            let mut wait = remaining.min(Duration::from_millis(20));
+            for peer in self.peers.values_mut() {
+                wait = peer.shared.transport.send_wait(wait);
+            }
+            match U::Timer::timeout(wait, self.receive.next()).await {
                 Ok(BufResult(result, bytes)) => {
                     let mut buffer = ReceiveBuffer {
                         bytes,
@@ -467,6 +467,7 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
             ) else {
                 return;
             };
+            self.stream.apply(&mut transport);
             let reply = transport::hello_reply(mode, client, server, token_id);
             transport.set_hello_reply(bytes.try_into().expect("fixed hello"), reply);
             if socket.send(reply).await.0.is_err() {
@@ -555,6 +556,11 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
                             ));
                         }
                         let selected = self.capabilities.select(&selection)?;
+                        state.transport.apply_negotiated(
+                            selected.transport,
+                            Role::Host,
+                            selected.video.bitrate_kbps,
+                        )?;
                         let codecs = SessionCodecs::from_factories(
                             &self.video,
                             &self.audio,
@@ -594,7 +600,7 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket>
                         id: peer.id,
                         token_id: state.transport.token_id,
                         peer: peer.socket.clone(),
-                        negotiated: state.negotiated.clone().unwrap(),
+                        negotiated: Rc::new(state.negotiated.clone().unwrap()),
                         alive: self.alive.clone(),
                         send: state.send.clone(),
                         status: state.status.clone(),

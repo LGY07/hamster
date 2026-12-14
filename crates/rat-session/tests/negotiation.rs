@@ -99,14 +99,14 @@ impl<C: Marker> VideoEncoder for Encoder<C> {
     fn format(&self) -> &VideoFormat {
         &self.format
     }
-    fn encode(&mut self, _: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
-        Ok(Vec::new())
+    fn encode(&mut self, _: RawVideoFrame<'_>) -> Result<rat_core::codec::MediaPackets> {
+        Ok(rat_core::codec::MediaPackets::new())
     }
     fn request_keyframe(&mut self) -> Result<()> {
         Ok(())
     }
-    fn flush(&mut self) -> Result<Vec<MediaPacket>> {
-        Ok(Vec::new())
+    fn flush(&mut self) -> Result<rat_core::codec::MediaPackets> {
+        Ok(rat_core::codec::MediaPackets::new())
     }
 }
 impl<C: Marker> VideoDecoder for Decoder<C> {
@@ -388,7 +388,11 @@ async fn callback_concurrent_sessions<U: UdpSocket>(cancel_wait: bool) {
         while disconnected.get() < 2 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "callback listener stalled"
+                "callback listener stalled connections={} sent={} disconnected={} events={}",
+                connections.borrow().len(),
+                sent,
+                disconnected.get(),
+                events.borrow().len()
             );
             let poll = listener.poll(Duration::from_millis(5), |event| match event {
                 ListenerEvent::Connected { session, .. } => {

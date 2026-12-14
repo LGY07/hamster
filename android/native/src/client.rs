@@ -58,6 +58,8 @@ pub struct Request {
     pub video_codecs: Vec<VideoCodec>,
     #[serde(default)]
     pub strict_preset: bool,
+    #[serde(default)]
+    pub transport: rat_core::transport::TransportConfig,
 }
 fn default_video_codecs() -> Vec<VideoCodec> {
     vec![VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::PyroWave]
@@ -251,6 +253,7 @@ impl Request {
             },
             permissions: self.permissions,
         };
+        self.transport.validate()?;
         config.validate()?;
         Ok((config, peer))
     }
@@ -279,6 +282,7 @@ async fn drive(
         privacy,
         video_codecs: local_video,
         strict_preset,
+        transport,
         ..
     } = request;
     let digest = Sha256::digest(&key[..]);
@@ -287,6 +291,7 @@ async fn drive(
     let security = Credential::new(id, Psk::new(*key));
     key.zeroize();
     let prepared = SessionBuilder::new(config)
+        .transport_config(transport)
         .video(Backends(
             PlatformVideo::<Hevc>(PhantomData),
             Backends(
@@ -374,8 +379,10 @@ async fn drive(
             let notified = control.wake.listen();
             // Bound reliable backlog and keep polling media/ACKs under input load.
             let input_limit = if permissions.usb { 3usize } else { 4usize };
-            let budget = input_limit.saturating_sub(session.pending_controls());
-            let inputs: Vec<_> = {
+            let budget = input_limit
+                .saturating_sub(session.pending_inputs())
+                .min(32usize.saturating_sub(session.pending_controls()));
+            let inputs: arrayvec::ArrayVec<_, 4> = {
                 let mut queue = control.inputs.lock().unwrap_or_else(|e| e.into_inner());
                 let count = budget.min(queue.len());
                 queue.drain(..count).collect()
@@ -387,7 +394,7 @@ async fn drive(
             }
             if permissions.usb {
                 usb.synchronize(control).await?;
-                for _ in 0..2usize.min(4usize.saturating_sub(session.pending_controls())) {
+                for _ in 0..16usize.min(28usize.saturating_sub(session.pending_controls())) {
                     let Some(message) = futures_lite::future::poll_once(usb.next())
                         .await
                         .transpose()?
@@ -424,7 +431,7 @@ async fn drive(
                 Wake,
                 Usb(hamster_input::usb::UsbMessage),
             }
-            let usb_budget = permissions.usb && session.pending_controls() < 4;
+            let usb_budget = permissions.usb && session.pending_controls() < 28;
             let incoming = futures_lite::future::race(
                 async {
                     notified.await;
@@ -524,6 +531,7 @@ mod tests {
                     };
                     let host = Capabilities {
                         version: VERSION,
+                        transport: Default::default(),
                         video_codecs: supported(host_mask),
                         audio_codecs: vec![AudioCodec::Opus],
                         encryption_modes: vec![Encryption::Chacha20Poly1305],
@@ -568,6 +576,7 @@ mod tests {
         for missing in 0..=6 {
             let mut host = Capabilities {
                 version: VERSION,
+                transport: Default::default(),
                 video_codecs: default_video_codecs(),
                 audio_codecs: vec![AudioCodec::Opus, AudioCodec::PcmS16Le],
                 encryption_modes: vec![Encryption::Chacha20Poly1305],
@@ -619,6 +628,7 @@ mod tests {
                 req.permissions.privacy = true;
                 let host = Capabilities {
                     version: VERSION,
+                    transport: Default::default(),
                     video_codecs: vec![VideoCodec::Hevc],
                     audio_codecs: vec![available],
                     encryption_modes: vec![Encryption::Chacha20Poly1305],
@@ -659,6 +669,7 @@ mod tests {
     }
     fn request(endpoint: &str) -> Request {
         Request {
+            transport: Default::default(),
             endpoint: endpoint.into(),
             codec: "hevc".into(),
             audio_codec: AudioCodec::Opus,
@@ -855,14 +866,14 @@ mod tests {
             fn format(&self) -> &VideoFormat {
                 &self.0
             }
-            fn encode(&mut self, _: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
-                Ok(vec![])
+            fn encode(&mut self, _: RawVideoFrame<'_>) -> Result<rat_core::codec::MediaPackets> {
+                Ok(rat_core::codec::media_packets![])
             }
             fn request_keyframe(&mut self) -> Result<()> {
                 Ok(())
             }
-            fn flush(&mut self) -> Result<Vec<MediaPacket>> {
-                Ok(vec![])
+            fn flush(&mut self) -> Result<rat_core::codec::MediaPackets> {
+                Ok(rat_core::codec::media_packets![])
             }
         }
         struct HostVideo;
@@ -1076,5 +1087,31 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+}
+
+#[cfg(test)]
+mod transport_json_tests {
+    #[test]
+    fn android_direction_json_roundtrips_rs_and_rejects_invalid_dimensions() {
+        let json = r#"{"downlink":{"reassembly_timeout_ms":500,"congestion":"cdg","fec":{"rs":{"data_shards":8,"parity_shards":2}}},"uplink":{"congestion":"off","fec":"off"}}"#;
+        let config: rat_core::transport::TransportConfig = serde_json::from_str(json).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.downlink.fec.shards(), (8, 2));
+        assert_eq!(config.downlink.reassembly_timeout_ms, 500);
+        assert_eq!(config.uplink.fec.shards(), (0, 0));
+        assert_eq!(
+            serde_json::from_str::<rat_core::transport::TransportConfig>(
+                &serde_json::to_string(&config).unwrap()
+            )
+            .unwrap(),
+            config
+        );
+        let mut invalid = config;
+        invalid.downlink.fec = rat_core::transport::FecConfig::Rs {
+            data_shards: 8,
+            parity_shards: 9,
+        };
+        assert!(invalid.validate().is_err());
     }
 }

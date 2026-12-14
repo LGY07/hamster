@@ -9,8 +9,10 @@ use crate::{Error, Result};
 
 const MSS: f64 = 1200.0;
 const WINDOW: usize = 8;
+#[cfg(test)]
 const DELAY_BACKOFF_INTERVAL_US: u64 = 500_000;
-const DELAY_GRADIENT_FLOOR_US: i64 = 2_000;
+
+pub use rat_core::transport::CdgParameters;
 
 /// All rates include datagram overhead. Bounds are application policy, not estimates.
 #[derive(Debug, Clone, Copy)]
@@ -44,10 +46,14 @@ pub struct CdgStats {
     pub delay_backoffs: u64,
     pub loss_backoffs: u64,
     pub hystart_exits: u64,
+    pub bandwidth_probes: u64,
+    pub accepted_probes: u64,
+    pub rejected_probes: u64,
 }
 
 pub(crate) struct Cdg {
     config: CdgConfig,
+    parameters: CdgParameters,
     cwnd: f64,
     shadow: f64,
     srtt: f64,
@@ -77,15 +83,33 @@ pub(crate) struct Cdg {
     last_rtt_sample: u64,
     backoff_observation: Option<(u64, u64)>,
     delay_suppressed_until: u64,
+    probe: Option<(f64, f64, u64)>,
+    last_probe: u64,
+    loss_epoch: u64,
+    epoch_acked: u64,
+    epoch_lost: u64,
+    epoch_min_rtt: u64,
+    epoch_lost_sent: u64,
 }
 impl Cdg {
+    #[cfg(test)]
     pub(crate) fn new(config: CdgConfig, seed: u64, now: u64) -> Self {
-        let cwnd = (config.initial_bitrate_bps as f64 * 0.020 / 8.0).min(10.0 * MSS);
+        Self::with_parameters(config, CdgParameters::default(), seed, now)
+    }
+    pub(crate) fn with_parameters(
+        config: CdgConfig,
+        parameters: CdgParameters,
+        seed: u64,
+        now: u64,
+    ) -> Self {
+        let cwnd = (config.initial_bitrate_bps as f64 * parameters.initial_rtt_ms as f64 / 8000.0)
+            .min(parameters.initial_window_packets as f64 * MSS);
         Self {
             config,
+            parameters,
             cwnd,
             shadow: cwnd,
-            srtt: 20_000.0,
+            srtt: parameters.initial_rtt_ms as f64 * 1000.0,
             initialized: false,
             round_start: now,
             round_min: u64::MAX,
@@ -112,6 +136,13 @@ impl Cdg {
             last_rtt_sample: now,
             backoff_observation: None,
             delay_suppressed_until: 0,
+            probe: None,
+            last_probe: now,
+            loss_epoch: now,
+            epoch_acked: 0,
+            epoch_lost: 0,
+            epoch_min_rtt: u64::MAX,
+            epoch_lost_sent: 0,
         }
     }
     pub(crate) fn rate(&self) -> u64 {
@@ -167,6 +198,58 @@ impl Cdg {
             self.last_feedback = now;
         }
     }
+    /// Distinguish sparse erasures under a demonstrably low queue from congestion.
+    /// Aggregate for a full RTT: one lost packet alone is not a loss-rate sample.
+    pub(crate) fn delivery_loss(
+        &mut self,
+        acked: u64,
+        lost: u64,
+        rtt: Option<u64>,
+        newest_lost: u64,
+        now: u64,
+    ) {
+        self.epoch_acked = self.epoch_acked.saturating_add(acked);
+        self.epoch_lost = self.epoch_lost.saturating_add(lost);
+        self.epoch_lost_sent = self.epoch_lost_sent.max(newest_lost);
+        if let Some(rtt) = rtt {
+            self.epoch_min_rtt = self.epoch_min_rtt.min(rtt);
+        }
+        if now.saturating_sub(self.loss_epoch) < (self.srtt as u64 * 8).max(1_000_000) {
+            return;
+        }
+        let enough = self.epoch_acked >= 8 * MSS as u64;
+        let sparse = self.epoch_lost.saturating_mul(100)
+            <= self
+                .epoch_acked
+                .saturating_add(self.epoch_lost)
+                .saturating_mul(3);
+        let low_queue = self.baseline_rtt != u64::MAX
+            && self.epoch_min_rtt
+                <= self.baseline_rtt.saturating_add(
+                    (self.parameters.probe_queue_budget_ms as u64 * 2000).max(10_000),
+                );
+        #[cfg(feature = "tracing")]
+        if self.epoch_lost > 0 {
+            tracing::debug!(
+                acked = self.epoch_acked,
+                lost = self.epoch_lost,
+                minimum = self.epoch_min_rtt,
+                baseline = self.baseline_rtt,
+                enough,
+                sparse,
+                low_queue,
+                "CDG loss observation"
+            );
+        }
+        if self.epoch_lost > 0 && !(enough && sparse && low_queue) {
+            self.loss(now, self.epoch_lost_sent);
+        }
+        self.loss_epoch = now;
+        self.epoch_acked = 0;
+        self.epoch_lost = 0;
+        self.epoch_min_rtt = u64::MAX;
+        self.epoch_lost_sent = 0;
+    }
     // Each recovery covers all media sent before its packet-time boundary.
     pub(crate) fn loss(&mut self, now: u64, newest_lost_sent: u64) {
         if (self.recovery_until != 0 && newest_lost_sent <= self.recovery_until)
@@ -174,7 +257,8 @@ impl Cdg {
         {
             return;
         }
-        self.cwnd *= 0.5;
+        self.cancel_probe();
+        self.cwnd *= self.parameters.loss_backoff_multiplier;
         self.shadow = self.cwnd;
         self.backoff_observation = None;
         self.delay_suppressed_until = 0;
@@ -188,12 +272,14 @@ impl Cdg {
     }
     pub(crate) fn tick(&mut self, now: u64) {
         // No delivery feedback: never maintain a stale high rate indefinitely.
+        let timeout = (self.srtt as u64 * 4).max(500_000);
         if self
             .last_media_sent
-            .is_some_and(|at| now.saturating_sub(at) <= 500_000)
-            && now.saturating_sub(self.last_feedback) > 500_000
+            .is_some_and(|at| now.saturating_sub(at) <= timeout)
+            && now.saturating_sub(self.last_feedback) > timeout
         {
-            self.cwnd *= 0.5;
+            self.cancel_probe();
+            self.cwnd *= self.parameters.loss_backoff_multiplier;
             self.shadow = self.cwnd;
             self.backoff_observation = None;
             self.delay_suppressed_until = 0;
@@ -216,7 +302,7 @@ impl Cdg {
             self.srtt = rtt_us as f64;
             self.cwnd = (self.config.initial_bitrate_bps.min(2_000_000) as f64 * self.srtt
                 / 8_000_000.0)
-                .max(10.0 * MSS);
+                .max(self.parameters.initial_window_packets as f64 * MSS);
             self.shadow = self.cwnd;
             self.backoff_observation = None;
             self.delay_suppressed_until = 0;
@@ -225,7 +311,8 @@ impl Cdg {
         } else {
             // Time-based smoothing is independent of ACK rate and codec frame rate.
             let elapsed = now.saturating_sub(self.last_rtt_sample);
-            let weight = 1.0 - (-(elapsed as f64) / 100_000.0).exp();
+            let weight = 1.0
+                - (-(elapsed as f64) / (self.parameters.rtt_smoothing_ms as f64 * 1000.0)).exp();
             self.srtt += (rtt_us as f64 - self.srtt) * weight;
         }
         self.last_rtt_sample = now;
@@ -274,13 +361,14 @@ impl Cdg {
                 .fold((0i64, 0i64), |sum, g| (sum.0 + g.0, sum.1 + g.1));
             let gradient = if gmin > 0 { gmin } else { gmax };
             self.stats.gradient_us = gradient / self.filled as i64;
-            if gmin < -(self.filled as i64 * DELAY_GRADIENT_FLOOR_US) {
+            if gmin < -(self.filled as i64 * (self.parameters.delay_gradient_ms as i64 * 1000)) {
                 self.ineffective = 0;
             }
             // Keep probabilistic delay yielding conservative: wireless RTT gradients
             // often persist briefly after a scheduling spike without sustained queueing.
             let probability = 1.0
-                - (-(gradient.max(0) as f64) * WINDOW as f64 / self.filled as f64 * 18.0
+                - (-(gradient.max(0) as f64) * WINDOW as f64 / self.filled as f64
+                    * self.parameters.delay_probability_factor
                     / 1_000_000.0)
                     .exp();
             self.rng ^= self.rng << 13;
@@ -289,15 +377,17 @@ impl Cdg {
             // User-space wakeups and wireless scheduling have millisecond noise.
             // Require a sustained mean gradient beyond the noise floor and avoid
             // repeatedly cutting bitrate during one transient queue episode.
-            if gradient > self.filled as i64 * DELAY_GRADIENT_FLOOR_US
-                && now.saturating_sub(self.last_reduction) >= DELAY_BACKOFF_INTERVAL_US
+            if gradient > self.filled as i64 * (self.parameters.delay_gradient_ms as i64 * 1000)
+                && now.saturating_sub(self.last_reduction)
+                    >= self.parameters.delay_backoff_interval_ms * 1000
                 && (self.rng as f64 / u64::MAX as f64) < probability
             {
                 // Never suppress a persistently growing minimum queue delay.
                 if now >= self.delay_suppressed_until || gmin > self.filled as i64 * 1000 {
+                    self.cancel_probe();
                     self.shadow = self.shadow.max(self.cwnd);
                     self.backoff_observation.get_or_insert((now, current.0));
-                    self.cwnd *= std::f64::consts::FRAC_1_SQRT_2;
+                    self.cwnd *= self.parameters.delay_backoff_multiplier;
                     self.last_reduction = now;
                     self.recovery_until = self.last_media_sent.unwrap_or(now);
                     self.stats.recovery = true;
@@ -307,7 +397,8 @@ impl Cdg {
                 }
             }
         }
-        if !backoff && !limited {
+        let probing = self.probe_round(now, interval, limited, backoff, current.0);
+        if !backoff && !limited && !probing {
             let increment = if self.slow_start {
                 (self.delivered as f64).min(self.cwnd)
             } else {
@@ -339,6 +430,61 @@ impl Cdg {
         self.pacing_wait_us = 0;
         self.sent = 0;
         self.delivered = 0;
+    }
+    fn cancel_probe(&mut self) {
+        if let Some((base, _, _)) = self.probe.take() {
+            self.cwnd = self.cwnd.min(base);
+            self.stats.rejected_probes += 1;
+        }
+    }
+    // One RTT of bounded extra flight, then measure useful delivery rather than ACK peaks.
+    // Failed probes roll back and leave a cooldown for draining; losses remain visible.
+    fn probe_round(
+        &mut self,
+        now: u64,
+        interval: u64,
+        limited: bool,
+        backoff: bool,
+        minimum: u64,
+    ) -> bool {
+        if backoff || limited {
+            self.cancel_probe();
+            return false;
+        }
+        let delivery_rate = self.delivered as f64 * 1_000_000.0 / interval.max(1) as f64;
+        let budget = self.parameters.probe_queue_budget_ms as u64 * 1000;
+        if let Some((base, before, previous_min)) = self.probe.take() {
+            let queue = minimum.saturating_sub(self.baseline_rtt);
+            if queue <= budget
+                && minimum <= previous_min.saturating_add(budget / 2)
+                && delivery_rate > before * 1.02
+            {
+                self.stats.accepted_probes += 1;
+            } else {
+                self.cwnd = self.cwnd.min(base);
+                self.stats.rejected_probes += 1;
+            }
+            self.last_probe = now;
+            return true;
+        }
+        if self.parameters.bandwidth_probe
+            && !self.slow_start
+            && now.saturating_sub(self.last_reduction) >= (self.srtt as u64 * 4).max(500_000)
+            && now.saturating_sub(self.last_probe) >= self.parameters.probe_interval_ms * 1000
+            && minimum.saturating_sub(self.baseline_rtt) <= budget / 2
+            && self.stats.gradient_us <= 0
+            && delivery_rate > 0.0
+        {
+            let extra = (self.cwnd * 0.1).min(self.rate() as f64 * budget as f64 / 8_000_000.0);
+            if extra >= 1.0 {
+                self.probe = Some((self.cwnd, delivery_rate, minimum));
+                self.cwnd += extra;
+                self.last_probe = now;
+                self.stats.bandwidth_probes += 1;
+                return true;
+            }
+        }
+        false
     }
     fn observe_backoff(&mut self, minimum: u64, now: u64) {
         let Some((started, before)) = self.backoff_observation else {
@@ -393,6 +539,61 @@ mod tests {
         )
     }
     #[test]
+    fn custom_parameters_control_startup_loss_and_reject_invalid_values() {
+        let mut parameters = CdgParameters {
+            initial_rtt_ms: 100,
+            initial_window_packets: 20,
+            loss_backoff_multiplier: 0.75,
+            ..Default::default()
+        };
+        parameters.validate().unwrap();
+        let mut c = Cdg::with_parameters(controller().config, parameters, 1234, 0);
+        assert_eq!(c.srtt, 100_000.0);
+        assert_eq!(c.cwnd, 24_000.0);
+        c.loss(200_000, 199_000);
+        assert_eq!(c.cwnd, 18_000.0);
+        parameters.delay_probability_factor = f64::NAN;
+        assert!(parameters.validate().is_err());
+        parameters = CdgParameters::default();
+        parameters.loss_backoff_multiplier = 1.0;
+        assert!(parameters.validate().is_err());
+    }
+    #[test]
+    fn sparse_low_queue_erasure_does_not_collapse_but_congestion_yields() {
+        let mut c = controller();
+        c.rtt(100_000, 100_000);
+        c.baseline_rtt = 100_000;
+        let before = c.cwnd;
+        for i in 1..=20 {
+            c.delivery_loss(
+                20_000,
+                if i % 5 == 0 { 1000 } else { 0 },
+                Some(102_000),
+                i * 100_000,
+                i * 100_000,
+            );
+        }
+        assert_eq!(c.cwnd, before);
+        assert_eq!(c.stats.loss_backoffs, 0);
+        for i in 21..=30 {
+            c.delivery_loss(20_000, 1000, Some(120_000), i * 100_000, i * 100_000);
+        }
+        assert!(c.cwnd < before);
+        assert!(c.stats.loss_backoffs > 0);
+    }
+    #[test]
+    fn high_loss_or_missing_queue_evidence_still_reduces_window() {
+        let mut c = controller();
+        c.rtt(100_000, 100_000);
+        c.baseline_rtt = 100_000;
+        let before = c.cwnd;
+        c.delivery_loss(100_000, 10_000, Some(100_000), 900_000, 1_000_000);
+        assert!(c.cwnd < before);
+        let before = c.cwnd;
+        c.delivery_loss(100_000, 1000, None, 1_900_000, 2_000_000);
+        assert!(c.cwnd < before);
+    }
+    #[test]
     fn increasing_delay_reduces_rate_and_remains_bounded() {
         let mut c = controller();
         for i in 1..30 {
@@ -429,6 +630,32 @@ mod tests {
         assert!((largest_reduction_ratio - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.001);
     }
     #[test]
+    fn bounded_probe_accepts_delivery_gain_and_rolls_back_queue_growth() {
+        let mut c = controller();
+        c.slow_start = false;
+        c.srtt = 100_000.0;
+        c.baseline_rtt = 100_000;
+        c.cwnd = 100_000.0;
+        c.delivered = 100_000;
+        assert!(c.probe_round(1_000_000, 100_000, false, false, 100_000));
+        let extra = c.cwnd - 100_000.0;
+        assert!(extra > 0.0 && extra <= 5000.0);
+        c.delivered = 104_000;
+        assert!(c.probe_round(1_100_000, 100_000, false, false, 100_000));
+        assert_eq!(c.stats.accepted_probes, 1);
+        let base = c.cwnd;
+        assert!(c.probe_round(2_200_000, 100_000, false, false, 100_000));
+        c.delivered = 100_000;
+        assert!(c.probe_round(2_300_000, 100_000, false, false, 110_000));
+        assert_eq!(c.cwnd, base);
+        assert_eq!(c.stats.rejected_probes, 1);
+        assert!(!c.probe_round(4_000_000, 100_000, true, false, 100_000));
+        assert!(c.probe_round(4_000_000, 100_000, false, false, 100_000));
+        c.loss(4_100_000, 4_000_001);
+        assert!(c.probe.is_none());
+        assert_eq!(c.cwnd, base * 0.5);
+    }
+    #[test]
     fn probes_alone_do_not_grow_window() {
         let mut c = controller();
         for i in 1..100 {
@@ -463,6 +690,18 @@ mod tests {
             c.rtt(10_000 + (i % 4) * 1000, now);
         }
         assert_eq!(c.stats().delay_backoffs, 0);
+    }
+    #[test]
+    fn high_rtt_feedback_timeout_scales_without_masking_blackhole() {
+        let mut c = controller();
+        c.rtt(300_000, 10_000);
+        let rate = c.rate();
+        c.sent(10_000, 600_000);
+        c.tick(600_000);
+        assert_eq!(c.rate(), rate);
+        c.sent(10_000, 1_300_000);
+        c.tick(1_300_000);
+        assert!(c.rate() < rate);
     }
     #[test]
     fn idle_sender_does_not_backoff_and_empty_feedback_cannot_hide_blackhole() {

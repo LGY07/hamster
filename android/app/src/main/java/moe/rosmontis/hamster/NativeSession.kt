@@ -14,6 +14,9 @@ import java.util.concurrent.atomic.AtomicReference
 object NativeBridge {
     init { System.loadLibrary("hamster_android") }
     @JvmStatic external fun pyroCreate(format: String, acceleration: String): Long
+    @JvmStatic external fun releaseVideoPacket(token: Long)
+    @JvmStatic external fun pyroDecodePacket(id: Long, token: Long): IntArray
+    @JvmStatic external fun pyroRenderPacketSurface(id: Long, token: Long): Boolean
     @JvmStatic external fun pyroDecode(id: Long, data: ByteArray, timestampUs: Long): IntArray
     @JvmStatic external fun pyroIsHardware(id: Long): Boolean
     @JvmStatic external fun pyroBackend(id: Long): String
@@ -62,6 +65,7 @@ interface NativeCallbacks {
     fun onPrepare(json: String)
     fun onConnected(json: String)
     fun onVideo(data: ByteArray, timestampUs: Long, keyframe: Boolean, captureAgeUs: Long, clockUncertaintyUs: Long)
+    fun onNativeVideo(token: Long, timestampUs: Long, keyframe: Boolean, captureAgeUs: Long, clockUncertaintyUs: Long)
     fun onAudio(data: ByteArray)
     fun onStats(received: Long, retransmissions: Long, expired: Long)
 }
@@ -155,6 +159,9 @@ class NativeSession(pyroPolicy: PyroWavePolicy, private val mediaCodecPolicy: Me
     }
     override fun onVideo(data: ByteArray, timestampUs: Long, keyframe: Boolean, captureAgeUs: Long, clockUncertaintyUs: Long) {
         media.video(data, timestampUs, keyframe, captureAgeUs, clockUncertaintyUs)
+    }
+    override fun onNativeVideo(token: Long, timestampUs: Long, keyframe: Boolean, captureAgeUs: Long, clockUncertaintyUs: Long) {
+        media.nativeVideo(token, timestampUs, keyframe, captureAgeUs, clockUncertaintyUs)
     }
     override fun onAudio(data: ByteArray) { media.audio(data) }
     override fun onStats(received: Long, retransmissions: Long, expired: Long) {

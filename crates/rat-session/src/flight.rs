@@ -2,6 +2,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+// Keep common contiguous/lightly reordered ACKs inline without inflating every
+// Datagram variant by 512 bytes. Fragmented snapshots spill, still bounded at 32.
+pub(crate) type AckRanges = smallvec::SmallVec<[AckRange; 4]>;
+pub(crate) fn deserialize_ranges<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AckRanges, D::Error> {
+    // Decode with a hard bound before allowing SmallVec to allocate.
+    let bounded = arrayvec::ArrayVec::<AckRange, 32>::deserialize(deserializer)?;
+    Ok(bounded.into_iter().collect())
+}
+
 pub(crate) const MAX_FLIGHT: usize = 8192;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) struct AckRange {
@@ -9,7 +20,7 @@ pub(crate) struct AckRange {
     pub last: u64,
 }
 pub(crate) struct Received {
-    pub ranges: Vec<AckRange>,
+    pub ranges: AckRanges,
     pub largest_at: u64,
     pub dirty: bool,
     pub last_ack: u64,
@@ -17,7 +28,7 @@ pub(crate) struct Received {
 impl Default for Received {
     fn default() -> Self {
         Self {
-            ranges: Vec::with_capacity(32),
+            ranges: AckRanges::new(),
             largest_at: 0,
             dirty: false,
             last_ack: 0,
@@ -61,6 +72,7 @@ impl Received {
     }
 }
 struct Sent {
+    reliable: bool,
     sequence: u64,
     at: u64,
     bytes: u64,
@@ -68,6 +80,9 @@ struct Sent {
 pub(crate) struct Flight {
     packets: VecDeque<Sent>,
     pub bytes: u64,
+    pub reliable_bytes: u64,
+    pub acked_reliable: u64,
+    pub lost_reliable: u64,
     pub lost_packets: u64,
     pub acked_packets: u64,
     pub last_ack: Option<u64>,
@@ -77,6 +92,7 @@ pub(crate) struct Delivery {
     pub rtt: Option<u64>,
     pub newest_sent: u64,
     pub lost: bool,
+    pub lost_bytes: u64,
     pub newest_lost_sent: u64,
 }
 impl Default for Flight {
@@ -84,6 +100,9 @@ impl Default for Flight {
         Self {
             packets: VecDeque::with_capacity(MAX_FLIGHT),
             bytes: 0,
+            reliable_bytes: 0,
+            acked_reliable: 0,
+            lost_reliable: 0,
             lost_packets: 0,
             acked_packets: 0,
             last_ack: None,
@@ -96,16 +115,25 @@ impl Flight {
     }
     pub fn sent(&mut self, sequence: u64, at: u64, bytes: u64) {
         self.packets.push_back(Sent {
+            reliable: false,
             sequence,
             at,
             bytes,
         });
         self.bytes += bytes;
     }
+    pub fn sent_reliable(&mut self, sequence: u64, at: u64, bytes: u64) {
+        self.sent(sequence, at, bytes);
+        self.packets.back_mut().unwrap().reliable = true;
+        self.reliable_bytes += bytes;
+    }
     pub fn cancel(&mut self, sequence: u64) {
         if let Some(index) = self.packets.iter().position(|p| p.sequence == sequence) {
             let p = self.packets.remove(index).expect("index checked");
             self.bytes -= p.bytes;
+            if p.reliable {
+                self.reliable_bytes -= p.bytes;
+            }
         }
     }
     pub fn expire(&mut self, now: u64, rtt: u64) -> Option<u64> {
@@ -117,7 +145,14 @@ impl Flight {
         {
             let p = self.packets.pop_front().expect("front checked");
             self.bytes -= p.bytes;
-            self.lost_packets += 1;
+            if p.reliable {
+                self.reliable_bytes -= p.bytes;
+            }
+            if p.reliable {
+                self.lost_reliable += 1;
+            } else {
+                self.lost_packets += 1;
+            }
             lost = Some(p.at);
         }
         lost
@@ -139,6 +174,7 @@ impl Flight {
             rtt: None,
             newest_sent: 0,
             lost: false,
+            lost_bytes: 0,
             newest_lost_sent: 0,
         };
         let mut range_index = 0;
@@ -151,7 +187,14 @@ impl Flight {
                 .is_some_and(|r| r.first <= p.sequence);
             if acked {
                 self.bytes -= p.bytes;
-                self.acked_packets += 1;
+                if p.reliable {
+                    self.reliable_bytes -= p.bytes;
+                }
+                if p.reliable {
+                    self.acked_reliable += 1;
+                } else {
+                    self.acked_packets += 1;
+                }
                 result.bytes += p.bytes;
                 result.newest_sent = result.newest_sent.max(p.at);
                 if p.sequence == largest {
@@ -164,8 +207,14 @@ impl Flight {
                 && now.saturating_sub(p.at) > (rtt * 9 / 8).max(20_000)
             {
                 self.bytes -= p.bytes;
-                self.lost_packets += 1;
+                if p.reliable {
+                    self.reliable_bytes -= p.bytes;
+                    self.lost_reliable += 1;
+                } else {
+                    self.lost_packets += 1;
+                }
                 result.lost = true;
+                result.lost_bytes += p.bytes;
                 result.newest_lost_sent = result.newest_lost_sent.max(p.at);
                 false
             } else {
@@ -180,6 +229,34 @@ impl Flight {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_budget_releases_reliable_bytes_on_ack_loss_cancel_and_expiry() {
+        let mut f = Flight::default();
+        f.sent_reliable(0, 0, 600);
+        f.sent(1, 0, 1000);
+        f.sent_reliable(2, 0, 600);
+        f.sent_reliable(3, 0, 600);
+        f.cancel(3);
+        assert_eq!((f.bytes, f.reliable_bytes), (2200, 1200));
+        let ranges = [
+            AckRange { first: 2, last: 2 },
+            AckRange {
+                first: 10,
+                last: 10,
+            },
+        ];
+        f.ack(&ranges, 0, 100_000, 20_000).unwrap();
+        assert_eq!((f.bytes, f.reliable_bytes), (0, 0));
+        assert_eq!(
+            (f.acked_reliable, f.lost_reliable, f.lost_packets),
+            (1, 1, 1)
+        );
+        f.ack(&ranges, 0, 100_001, 20_000).unwrap();
+        assert_eq!(f.acked_reliable, 1);
+        f.sent_reliable(11, 100_001, 600);
+        assert!(f.expire(400_002, 20_000).is_some());
+        assert_eq!((f.bytes, f.reliable_bytes, f.lost_reliable), (0, 0, 2));
+    }
     #[test]
     fn reordered_ranges_merge_and_ack_does_not_double_count() {
         let mut received = Received::default();

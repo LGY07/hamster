@@ -52,9 +52,9 @@ struct Renderer {
     decoded: wgpu::TextureView,
     reconfigure: bool,
 }
-static RENDERERS: OnceLock<Mutex<HashMap<i64, Renderer>>> = OnceLock::new();
+static RENDERERS: OnceLock<Mutex<HashMap<i64, Arc<Mutex<Renderer>>>>> = OnceLock::new();
 static NEXT: AtomicI64 = AtomicI64::new(1);
-fn renderers() -> &'static Mutex<HashMap<i64, Renderer>> {
+fn renderers() -> &'static Mutex<HashMap<i64, Arc<Mutex<Renderer>>>> {
     RENDERERS.get_or_init(Mutex::default)
 }
 
@@ -208,7 +208,7 @@ impl Renderer {
             reconfigure: false,
         })
     }
-    fn render(&mut self, data: Vec<u8>, timestamp_us: u64) -> Result<bool, String> {
+    fn render(&mut self, packet: MediaPacket) -> Result<bool, String> {
         if let Some(error) = self.context.lost() {
             return Err(error);
         }
@@ -246,16 +246,7 @@ impl Renderer {
             .device()
             .create_command_encoder(&Default::default());
         self.decoder
-            .record_to_texture(
-                &MediaPacket {
-                    track: Track::Video,
-                    keyframe: true,
-                    timestamp_us,
-                    data: data.into(),
-                },
-                &self.decoded,
-                &mut commands,
-            )
+            .record_to_texture(&packet, &self.decoded, &mut commands)
             .map_err(|e| e.to_string())?;
         let target = output.texture.create_view(&Default::default());
         {
@@ -301,7 +292,7 @@ pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroCreateSurface
             renderers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(id, renderer);
+                .insert(id, Arc::new(Mutex::new(renderer)));
             Ok(id)
         }));
         match result {
@@ -329,31 +320,69 @@ pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroRenderSurface
     data: JByteArray,
     timestamp: jlong,
 ) -> jboolean {
-    env.with_env(|env| -> jni::errors::Result<_> {
-        let result = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
-            let bytes = env.convert_byte_array(data).map_err(|e| e.to_string())?;
-            let mut registry = renderers().lock().unwrap_or_else(|e| e.into_inner());
-            registry
-                .get_mut(&id)
-                .ok_or("PyroWave renderer missing")?
-                .render(bytes, timestamp as u64)
-        }));
-        match result {
-            Ok(Ok(presented)) => Ok(presented),
-            error => {
-                let message = match error {
-                    Ok(Err(e)) => e,
-                    _ => "PyroWave surface rendering panicked".into(),
-                };
-                env.throw_new(
-                    jni::jni_str!("java/lang/IllegalStateException"),
-                    jni::strings::JNIString::from(message),
-                )?;
-                Ok(false)
-            }
-        }
+    env.with_env(|env| {
+        let packet = env
+            .convert_byte_array(data)
+            .map(|bytes| MediaPacket {
+                track: Track::Video,
+                keyframe: true,
+                timestamp_us: timestamp as u64,
+                data: bytes.into(),
+            })
+            .map_err(|e| e.to_string());
+        render_java(env, id, packet)
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroRenderPacketSurface(
+    mut env: EnvUnowned,
+    _: JClass,
+    id: jlong,
+    token: jlong,
+) -> jboolean {
+    env.with_env(|env| {
+        render_java(
+            env,
+            id,
+            crate::native_frames::take(token).map_err(|e| e.to_string()),
+        )
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+fn render_java(
+    env: &mut jni::Env<'_>,
+    id: i64,
+    packet: Result<MediaPacket, String>,
+) -> jni::errors::Result<bool> {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
+        let packet = packet?;
+        let renderer = renderers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+            .ok_or("PyroWave renderer missing")?;
+        let result = renderer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .render(packet);
+        result
+    }));
+    match result {
+        Ok(Ok(presented)) => Ok(presented),
+        error => {
+            let message = match error {
+                Ok(Err(e)) => e,
+                _ => "PyroWave surface rendering panicked".into(),
+            };
+            env.throw_new(
+                jni::jni_str!("java/lang/IllegalStateException"),
+                jni::strings::JNIString::from(message),
+            )?;
+            Ok(false)
+        }
+    }
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroDestroySurface(
@@ -361,8 +390,9 @@ pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroDestroySurfac
     _: JClass,
     id: jlong,
 ) {
-    renderers()
+    let removed = renderers()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id);
+    drop(removed);
 }

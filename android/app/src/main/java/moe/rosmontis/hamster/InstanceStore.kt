@@ -37,7 +37,15 @@ class InstanceStore(context: Context, private val alias: String = "hamster.insta
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
         return String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
     }
-    fun load(): List<SavedInstance> = decode(preferences.getString("saved", "[]") ?: "[]")
+    fun load(legacyAdvanced: TransportSettings = TransportSettings()): List<SavedInstance> {
+        val json = preferences.getString("saved", "[]") ?: "[]"
+        val instances = decode(json, legacyAdvanced)
+        val entries = JSONArray(json)
+        if ((0 until entries.length()).any { !entries.getJSONObject(it).getJSONObject("settings").has("transport") }) {
+            save(instances)
+        }
+        return instances
+    }
     fun save(instances: List<SavedInstance>) {
         check(preferences.edit().putString("saved", encode(instances)).commit()) { "无法保存实例" }
     }
@@ -48,13 +56,15 @@ class InstanceStore(context: Context, private val alias: String = "hamster.insta
                 put("settings", JSONObject(instance.settings.request()))
             }) }
         }.toString()
-        internal fun decode(json: String): List<SavedInstance> {
+        internal fun decode(json: String, legacyAdvanced: TransportSettings = TransportSettings()): List<SavedInstance> {
             val array = JSONArray(json)
             return (0 until array.length()).map { index ->
                 val entry = array.getJSONObject(index)
                 val settings = entry.getJSONObject("settings")
                 SavedInstance(entry.getString("id"), entry.getString("name"),
-                    ConnectionSettings.fromJson(settings), entry.getString("key"))
+                    ConnectionSettings.fromJson(settings).let {
+                        if (settings.has("transport") || settings.has("stream")) it else it.copy(advanced = legacyAdvanced)
+                    }, entry.getString("key"))
             }
         }
     }

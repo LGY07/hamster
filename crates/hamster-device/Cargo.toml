@@ -17,7 +17,7 @@ usbip-win2 = ["dep:ureq", "dep:serde_json", "dep:sha2", "dep:tempfile", "windows
 
 [build-dependencies]
 ureq = { version = "3.6", default-features = false, features = ["native-tls", "socks-proxy"], optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { version = "1", optional = true }
 sha2 = { workspace = true, optional = true }
 
 [dependencies]

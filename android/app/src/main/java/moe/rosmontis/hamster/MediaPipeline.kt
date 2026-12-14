@@ -20,8 +20,10 @@ data class LiveMediaStats(val fps: Double, val latencyMs: Double?, val gpuSubmis
 
 /** Network callbacks enqueue bounded packets; video and audio have independent device workers. */
 class MediaPipeline(private val pyroPolicy: PyroWavePolicy, private val mediaCodecPolicy: MediaCodecPolicy, private val keyframe: () -> Unit, private val backend: (String) -> Unit, private val failure: (String) -> Unit, private val pyroGpuSurface: Boolean = true, private val metrics: (LiveMediaStats) -> Unit = {}) {
-    private data class Frame(val bytes: ByteArray, val timestampUs: Long, val receivedNs: Long,
-        val captureNs: Long?, val uncertaintyUs: Long)
+    private data class Frame(val bytes: ByteArray?, val timestampUs: Long, val receivedNs: Long,
+        val captureNs: Long?, val uncertaintyUs: Long, val nativePacket: Long = 0L) {
+        fun release() { if (nativePacket != 0L) NativeBridge.releaseVideoPacket(nativePacket) }
+    }
     private data class Arrival(val receivedNs: Long, val captureNs: Long?, val uncertaintyUs: Long)
     private val thread = HandlerThread("hamster-media", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -39,6 +41,19 @@ class MediaPipeline(private val pyroPolicy: PyroWavePolicy, private val mediaCod
     // Local monotonic measurements do not include network or physical display latency.
     private val arrivals = LinkedHashMap<Long, Arrival>()
     private var submittedFrames = 0L
+    private var lastPresentationNs = 0L
+    private var maxPresentationGapNs = 0L
+    private var presentationStalls = 0L
+    private var presentationStallNs = 0L
+    private fun presentationArrived() {
+        val now = System.nanoTime()
+        if (lastPresentationNs != 0L) {
+            val gap = now - lastPresentationNs
+            maxPresentationGapNs = maxOf(maxPresentationGapNs, gap)
+            if (gap > 100_000_000L) { presentationStalls++; presentationStallNs += gap - 100_000_000L }
+        }
+        lastPresentationNs = now
+    }
     private var renderedFrames = 0L
     private var renderCallbacks = 0L
     private var renderSamples = 0L
@@ -72,6 +87,7 @@ class MediaPipeline(private val pyroPolicy: PyroWavePolicy, private val mediaCod
         renderCallbacks++
         val received = arrivals[timestampUs]?.receivedNs ?: return
         renderedFrames++
+        presentationArrived()
         val elapsed = nanoTime - received
         // Some vendor codecs echo media PTS as render time instead of a system monotonic time.
         if (elapsed < 0 || nanoTime > System.nanoTime()) {
@@ -124,6 +140,9 @@ class MediaPipeline(private val pyroPolicy: PyroWavePolicy, private val mediaCod
         lastReportNs = now
         if (!BuildConfig.DEBUG) return
         performanceReport = JSONObject().put("submitted", submittedFrames).put("rendered", renderedFrames)
+            .put("max_presentation_gap_ms", maxPresentationGapNs / 1e6)
+            .put("presentation_stalls_over_100ms", presentationStalls)
+            .put("presentation_stall_excess_ms", presentationStallNs / 1e6)
             .put("queue_ms", if (submittedFrames == 0L) 0.0 else queueNs / submittedFrames / 1e6)
             .put("max_queue_ms", maxQueueNs / 1e6)
             .put("receive_to_output_ms", if (outputFrames == 0L) JSONObject.NULL else outputNs / outputFrames / 1e6)
@@ -168,7 +187,7 @@ class MediaPipeline(private val pyroPolicy: PyroWavePolicy, private val mediaCod
         if (pyroDecoder != 0L) { NativeBridge.pyroDestroy(pyroDecoder); pyroDecoder = 0 }
         if (pyroSurface != 0L) { NativeBridge.pyroDestroySurface(pyroSurface); pyroSurface = 0 }
         bitmap?.recycle(); bitmap = null
-        videoQueue.clear()
+        clearVideoQueue()
         arrivals.clear()
         waitForKeyframe.set(true)
         val format = format ?: return
@@ -223,22 +242,44 @@ class MediaPipeline(private val pyroPolicy: PyroWavePolicy, private val mediaCod
         prepared()
         keyframe()
     }
-    fun video(data: ByteArray, timestampUs: Long, keyframe: Boolean, captureAgeUs: Long = -1, clockUncertaintyUs: Long = -1) {
-        if (closed.get()) return
-        if (waitForKeyframe.get() && !keyframe) return
-        if (keyframe) waitForKeyframe.set(false)
-        val receivedNs = System.nanoTime()
-        val frame = Frame(data, timestampUs, receivedNs,
-            if (captureAgeUs in 0..60_000_000 && clockUncertaintyUs >= 0) receivedNs - captureAgeUs * 1000 else null,
-            clockUncertaintyUs.coerceAtLeast(0))
-        if (!videoQueue.offer(frame)) {
-            // Compressed interframes depend on their predecessors. Resume only from a keyframe.
-            videoQueue.clear()
-            waitForKeyframe.set(true)
-            if (keyframe && videoQueue.offer(frame)) waitForKeyframe.set(false)
-            else this.keyframe()
+    fun video(data: ByteArray, timestampUs: Long, keyframe: Boolean, captureAgeUs: Long = -1, clockUncertaintyUs: Long = -1) =
+        enqueueVideo(data, 0L, timestampUs, keyframe, captureAgeUs, clockUncertaintyUs)
+
+    fun nativeVideo(token: Long, timestampUs: Long, keyframe: Boolean, captureAgeUs: Long, clockUncertaintyUs: Long) =
+        enqueueVideo(null, token, timestampUs, keyframe, captureAgeUs, clockUncertaintyUs)
+
+    @Synchronized
+    private fun clearVideoQueue() {
+        while (true) (videoQueue.poll() ?: break).release()
+    }
+
+    // Serialize enqueue/clear so close cannot leave a newly enqueued native token behind.
+    @Synchronized
+    private fun enqueueVideo(data: ByteArray?, token: Long, timestampUs: Long, keyframe: Boolean, captureAgeUs: Long, clockUncertaintyUs: Long) {
+        var owned = token != 0L
+        try {
+            if (closed.get()) return
+            if (waitForKeyframe.get() && !keyframe) return
+            if (keyframe) waitForKeyframe.set(false)
+            val receivedNs = System.nanoTime()
+            val frame = Frame(data, timestampUs, receivedNs,
+                if (captureAgeUs in 0..60_000_000 && clockUncertaintyUs >= 0) receivedNs - captureAgeUs * 1000 else null,
+                clockUncertaintyUs.coerceAtLeast(0), token)
+            if (videoQueue.offer(frame)) {
+                owned = false
+            } else {
+                // Preserve the existing overflow/reference recovery policy.
+                clearVideoQueue()
+                waitForKeyframe.set(true)
+                if (keyframe && videoQueue.offer(frame)) {
+                    waitForKeyframe.set(false)
+                    owned = false
+                } else this.keyframe()
+            }
+            wakeMedia()
+        } finally {
+            if (owned) NativeBridge.releaseVideoPacket(token)
         }
-        wakeMedia()
     }
     fun audio(data: ByteArray) {
         if (closed.get()) return
@@ -262,36 +303,45 @@ class MediaPipeline(private val pyroPolicy: PyroWavePolicy, private val mediaCod
                         }
                         val buffer = checkNotNull(codec.getInputBuffer(input))
                         buffer.clear()
-                        check(frame.bytes.size <= buffer.remaining()) { "视频帧超出解码器缓冲区" }
-                        buffer.put(frame.bytes)
+                        val bytes = checkNotNull(frame.bytes)
+                        check(bytes.size <= buffer.remaining()) { "视频帧超出解码器缓冲区" }
+                        buffer.put(bytes)
                         submitted(frame)
-                        codec.queueInputBuffer(input, 0, frame.bytes.size, frame.timestampUs, 0)
+                        codec.queueInputBuffer(input, 0, bytes.size, frame.timestampUs, 0)
                     }
                     drainVideo(codec)
                 }
                 if (pyroDecoder != 0L || pyroSurface != 0L) {
                     // Independent frames: discard stale work instead of building latency.
                     var frame = videoQueue.poll()
-                    while (videoQueue.isNotEmpty()) frame = videoQueue.poll() ?: frame
+                    while (true) {
+                        val next = videoQueue.poll() ?: break
+                        frame?.release()
+                        frame = next
+                    }
                     frame?.let {
-                        submitted(it)
-                        if (pyroSurface != 0L) {
-                            if (NativeBridge.pyroRenderSurface(pyroSurface, it.bytes, it.timestampUs)) {
-                                outputReady(it.timestampUs)
-                                renderedFrames++; captureFinished(it.timestampUs, System.nanoTime(), "gpu_submission")
-                            } else arrivals.remove(it.timestampUs)
-                            return@let
-                        }
-                        val pixels = NativeBridge.pyroDecode(pyroDecoder, it.bytes, it.timestampUs)
-                        val image = checkNotNull(bitmap)
-                        image.setPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
-                        outputReady(it.timestampUs)
-                        surface?.takeIf { output -> output.isValid }?.let { output ->
-                            val canvas = output.lockCanvas(null)
-                            try { canvas.drawBitmap(image, null, Rect(0, 0, canvas.width, canvas.height), null) }
-                            finally { output.unlockCanvasAndPost(canvas) }
-                            renderedFrames++; captureFinished(it.timestampUs, System.nanoTime(), "canvas_post")
-                        }
+                        try {
+                            submitted(it)
+                            if (pyroSurface != 0L) {
+                                val presented = if (it.nativePacket != 0L) NativeBridge.pyroRenderPacketSurface(pyroSurface, it.nativePacket)
+                                    else NativeBridge.pyroRenderSurface(pyroSurface, checkNotNull(it.bytes), it.timestampUs)
+                                if (presented) {
+                                    outputReady(it.timestampUs)
+                                    renderedFrames++; presentationArrived(); captureFinished(it.timestampUs, System.nanoTime(), "gpu_submission")
+                                } else arrivals.remove(it.timestampUs)
+                                return@let
+                            }
+                            val pixels = if (it.nativePacket != 0L) NativeBridge.pyroDecodePacket(pyroDecoder, it.nativePacket) else NativeBridge.pyroDecode(pyroDecoder, checkNotNull(it.bytes), it.timestampUs)
+                            val image = checkNotNull(bitmap)
+                            image.setPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
+                            outputReady(it.timestampUs)
+                            surface?.takeIf { output -> output.isValid }?.let { output ->
+                                val canvas = output.lockCanvas(null)
+                                try { canvas.drawBitmap(image, null, Rect(0, 0, canvas.width, canvas.height), null) }
+                                finally { output.unlockCanvasAndPost(canvas) }
+                                renderedFrames++; captureFinished(it.timestampUs, System.nanoTime(), "canvas_post")
+                            }
+                        } finally { it.release() }
                     }
                 }
             }
@@ -348,7 +398,7 @@ class MediaPipeline(private val pyroPolicy: PyroWavePolicy, private val mediaCod
             if (pyroDecoder != 0L) { NativeBridge.pyroDestroy(pyroDecoder); pyroDecoder = 0 }
             if (pyroSurface != 0L) { NativeBridge.pyroDestroySurface(pyroSurface); pyroSurface = 0 }
             bitmap?.recycle(); bitmap = null
-            videoQueue.clear(); arrivals.clear()
+            clearVideoQueue(); arrivals.clear()
             thread.quitSafely()
         }
     }

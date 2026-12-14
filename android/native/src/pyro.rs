@@ -16,13 +16,13 @@ use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicI64, Ordering},
     },
 };
-static DECODERS: OnceLock<Mutex<HashMap<i64, PyroWaveDecoder>>> = OnceLock::new();
+static DECODERS: OnceLock<Mutex<HashMap<i64, Arc<Mutex<PyroWaveDecoder>>>>> = OnceLock::new();
 static NEXT: AtomicI64 = AtomicI64::new(1);
-fn decoders() -> &'static Mutex<HashMap<i64, PyroWaveDecoder>> {
+fn decoders() -> &'static Mutex<HashMap<i64, Arc<Mutex<PyroWaveDecoder>>>> {
     DECODERS.get_or_init(Mutex::default)
 }
 
@@ -54,7 +54,7 @@ pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroCreate(
                 decoders()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(id, decoder);
+                    .insert(id, Arc::new(Mutex::new(decoder)));
                 Ok(id)
             }));
             match result {
@@ -80,33 +80,69 @@ pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroDecode(
     data: JByteArray,
     timestamp: jlong,
 ) -> jintArray {
-    env.with_env(|env| -> jni::errors::Result<_> {
-        let execute = || {
-            let result = catch_unwind(AssertUnwindSafe(|| -> Result<jintArray, String> {
-                let data = env.convert_byte_array(data).map_err(|e| e.to_string())?;
-                let mut registry = decoders().lock().unwrap_or_else(|e| e.into_inner());
-                let decoder = registry.get_mut(&id).ok_or("PyroWave decoder missing")?;
-                let pixels = decode_pixels(decoder, data, timestamp)?;
-                let output = env.new_int_array(pixels.len()).map_err(|e| e.to_string())?;
-                output
-                    .set_region(env, 0, &pixels)
-                    .map_err(|e| e.to_string())?;
-                Ok(output.into_raw())
-            }));
-            match result {
-                Ok(Ok(array)) => array,
-                _ => {
-                    let _ = env.throw_new(
-                        jni::jni_str!("java/lang/IllegalStateException"),
-                        jni::jni_str!("Invalid or undecodable PyroWave frame"),
-                    );
-                    std::ptr::null_mut()
-                }
-            }
-        };
-        Ok(execute())
+    env.with_env(|env| {
+        let packet = env
+            .convert_byte_array(data)
+            .map(|data| MediaPacket {
+                track: Track::Video,
+                timestamp_us: timestamp as u64,
+                keyframe: true,
+                data: data.into(),
+            })
+            .map_err(|e| e.to_string());
+        decode_java(env, id, packet)
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroDecodePacket(
+    mut env: EnvUnowned,
+    _: JClass,
+    id: jlong,
+    token: jlong,
+) -> jintArray {
+    env.with_env(|env| {
+        decode_java(
+            env,
+            id,
+            crate::native_frames::take(token).map_err(|e| e.to_string()),
+        )
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+fn decode_java(
+    env: &mut jni::Env<'_>,
+    id: i64,
+    packet: Result<MediaPacket, String>,
+) -> jni::errors::Result<jintArray> {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<jintArray, String> {
+        let packet = packet?;
+        let decoder = decoders()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+            .ok_or("PyroWave decoder missing")?;
+        let pixels = decode_packet_pixels(
+            &mut *decoder.lock().unwrap_or_else(|e| e.into_inner()),
+            packet,
+        )?;
+        let output = env.new_int_array(pixels.len()).map_err(|e| e.to_string())?;
+        output
+            .set_region(env, 0, &pixels)
+            .map_err(|e| e.to_string())?;
+        Ok(output.into_raw())
+    }));
+    match result {
+        Ok(Ok(array)) => Ok(array),
+        _ => {
+            env.throw_new(
+                jni::jni_str!("java/lang/IllegalStateException"),
+                jni::jni_str!("Invalid or undecodable PyroWave frame"),
+            )?;
+            Ok(std::ptr::null_mut())
+        }
+    }
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroDestroy(
@@ -114,25 +150,34 @@ pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroDestroy(
     _: JClass,
     id: jlong,
 ) {
-    decoders()
+    let removed = decoders()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id);
+    drop(removed);
 }
 
+#[cfg(test)]
 fn decode_pixels(
     decoder: &mut impl VideoDecoder,
     data: Vec<u8>,
     timestamp: i64,
 ) -> Result<Vec<i32>, String> {
-    let frames = decoder
-        .decode(&MediaPacket {
+    decode_packet_pixels(
+        decoder,
+        MediaPacket {
             track: Track::Video,
             timestamp_us: timestamp as u64,
             keyframe: true,
             data: data.into(),
-        })
-        .map_err(|e| e.to_string())?;
+        },
+    )
+}
+fn decode_packet_pixels(
+    decoder: &mut impl VideoDecoder,
+    packet: MediaPacket,
+) -> Result<Vec<i32>, String> {
+    let frames = decoder.decode(&packet).map_err(|e| e.to_string())?;
     let frame = frames.first().ok_or("PyroWave frame missing")?;
     let pixels: Vec<i32> = frame
         .rgb24
@@ -151,11 +196,17 @@ pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroIsHardware(
     _: JClass,
     id: jlong,
 ) -> jboolean {
-    decoders()
+    let decoder = decoders()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .is_some_and(PyroWaveDecoder::is_hardware)
+        .cloned();
+    decoder.is_some_and(|decoder| {
+        decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_hardware()
+    })
 }
 
 fn decoder_backend(decoder: &PyroWaveDecoder) -> String {
@@ -172,12 +223,16 @@ pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroBackend(
     id: jlong,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<_> {
-        let registry = decoders().lock().unwrap_or_else(|e| e.into_inner());
-        let decoder = registry
+        let decoder = decoders()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&id)
+            .cloned()
             .ok_or(jni::errors::Error::NullPtr("PyroWave decoder missing"))?;
-        env.new_string(decoder_backend(decoder))
-            .map(JString::into_raw)
+        env.new_string(decoder_backend(
+            &decoder.lock().unwrap_or_else(|e| e.into_inner()),
+        ))
+        .map(JString::into_raw)
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -251,5 +306,11 @@ mod tests {
         }
         assert!(decode_pixels(decoder, data[..4].to_vec(), 2).is_err());
         assert!(decode_pixels(decoder, data, 3).is_ok());
+        let token = crate::native_frames::retain(90_001, &packets[0]).unwrap();
+        let packet = crate::native_frames::take(token).unwrap();
+        assert_eq!(packet.data.as_ptr(), packets[0].data.as_ptr());
+        assert_eq!(decode_packet_pixels(decoder, packet).unwrap(), pixels);
+        assert!(crate::native_frames::take(token).is_err());
+        crate::native_frames::release(token);
     }
 }

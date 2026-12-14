@@ -101,7 +101,10 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend> SessionCodecs<V, A> {
             .as_mut()
             .ok_or_else(|| Error::Unsupported("audio receiving disabled for this role".into()))
     }
-    pub fn encode_video(&mut self, frame: RawVideoFrame<'_>) -> Result<Vec<MediaPacket>> {
+    pub fn encode_video(
+        &mut self,
+        frame: RawVideoFrame<'_>,
+    ) -> Result<rat_core::codec::MediaPackets> {
         self.video_encoder()?.encode(frame)
     }
     pub fn decode_video(&mut self, packet: &MediaPacket) -> Result<Vec<DecodedVideoFrame>> {
@@ -110,7 +113,11 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend> SessionCodecs<V, A> {
         }
         self.video_decoder()?.decode(packet)
     }
-    pub fn encode_audio(&mut self, timestamp_us: u64, samples: &[u8]) -> Result<Vec<MediaPacket>> {
+    pub fn encode_audio(
+        &mut self,
+        timestamp_us: u64,
+        samples: &[u8],
+    ) -> Result<rat_core::codec::MediaPackets> {
         self.audio_encoder()?.encode(timestamp_us, samples)
     }
     pub fn decode_audio(&mut self, packet: &MediaPacket) -> Result<Vec<i16>> {

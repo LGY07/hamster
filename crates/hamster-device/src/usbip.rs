@@ -8,6 +8,29 @@ pub use installer::install as install_driver;
 mod linux;
 pub use bridge::UsbIpBridge;
 
+/// Inspect prerequisites without opening a listener or importing any device.
+pub fn system_available() -> io::Result<bool> {
+    #[cfg(all(target_os = "windows", feature = "usbip-win2"))]
+    {
+        let client = std::env::var_os("ProgramFiles")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "C:/Program Files".into())
+            .join("USBip/usbip.exe");
+        Ok(installer::driver_running()? && client.is_file())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(linux::available())
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "windows", feature = "usbip-win2")
+    )))]
+    {
+        Ok(false)
+    }
+}
+
 pub const VERSION: u16 = 0x0111;
 pub const OP_REQ_IMPORT: u16 = 0x8003;
 pub const OP_REP_IMPORT: u16 = 0x0003;

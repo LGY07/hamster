@@ -31,7 +31,7 @@ fn generates_inline_key_and_preserves_existing_files() {
     let directory = tempfile::tempdir().unwrap();
     let generated = directory.path().join("wheel.toml");
     let first = wheel()
-        .arg("--generate-config")
+        .args(["config", "generate"])
         .current_dir(directory.path())
         .output()
         .unwrap();
@@ -46,9 +46,8 @@ fn generates_inline_key_and_preserves_existing_files() {
     assert!(!directory.path().join("wheel.key").exists());
 
     let checked = wheel()
-        .arg("--config")
+        .args(["config", "check", "--config"])
         .arg(&generated)
-        .arg("--check")
         .output()
         .unwrap();
     assert!(
@@ -59,7 +58,7 @@ fn generates_inline_key_and_preserves_existing_files() {
 
     fs::write(&generated, "# keep my configuration\n").unwrap();
     let repeated = wheel()
-        .arg("--generate-config")
+        .args(["config", "generate"])
         .arg(&generated)
         .output()
         .unwrap();
@@ -83,7 +82,7 @@ fn generates_inline_key_and_preserves_existing_files() {
 fn stdout_and_explicit_path_get_independent_keys() {
     let directory = tempfile::tempdir().unwrap();
     let stdout = wheel()
-        .args(["--generate-config", "-"])
+        .args(["config", "generate", "-"])
         .current_dir(directory.path())
         .output()
         .unwrap();
@@ -93,7 +92,7 @@ fn stdout_and_explicit_path_get_independent_keys() {
 
     let path = directory.path().join("带空格的配置 file.toml");
     let written = wheel()
-        .arg("--generate-config")
+        .args(["config", "generate"])
         .arg(&path)
         .output()
         .unwrap();
@@ -108,20 +107,37 @@ fn stdout_and_explicit_path_get_independent_keys() {
 #[test]
 fn clap_reports_conflicting_modes_and_missing_values() {
     for args in [
-        vec!["--generate-config", "--check"],
-        vec!["--generate-config", "--config", "other.toml"],
+        vec!["config", "generate", "--check"],
+        vec!["config", "generate", "--config", "other.toml"],
         vec!["--config"],
-        vec!["--install-usb-driver", "--check"],
-        vec!["--install-usb-driver", "--generate-config"],
-        vec!["--install-usb-driver", "--config", "other.toml"],
+        vec!["run"],
+        vec!["driver", "install"],
+        vec!["driver", "status", "unknown"],
+        vec!["service", "install", "--config"],
+        vec!["service", "status", "--config", "other.toml"],
+        vec!["--install-usb-driver"],
     ] {
         let result = wheel().args(args).output().unwrap();
         assert_eq!(result.status.code(), Some(2));
     }
-    let help = wheel().arg("--help").output().unwrap();
-    assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("--generate-config"));
-    assert!(String::from_utf8_lossy(&help.stdout).contains("--install-usb-driver"));
+    for args in [
+        vec!["--help"],
+        vec!["config", "--help"],
+        vec!["driver", "install", "--help"],
+        vec!["driver", "status", "--help"],
+        vec!["service", "--help"],
+        vec!["service", "install", "--help"],
+    ] {
+        let help = wheel().args(args).output().unwrap();
+        assert!(help.status.success());
+    }
+    let help = wheel().args(["service", "--help"]).output().unwrap();
+    let text = String::from_utf8_lossy(&help.stdout);
+    for command in ["install", "uninstall", "start", "stop", "status"] {
+        assert!(text.contains(command));
+    }
+    assert!(!text.contains("agent"));
+    assert!(!text.contains("host"));
 }
 
 #[test]
@@ -130,7 +146,7 @@ fn logging_filter_comes_from_rust_log() {
     let generated = directory.path().join("wheel.toml");
     assert!(
         wheel()
-            .arg("--generate-config")
+            .args(["config", "generate"])
             .arg(&generated)
             .output()
             .unwrap()
@@ -139,9 +155,8 @@ fn logging_filter_comes_from_rust_log() {
     );
     for filter in ["info", "wheel=debug,rat_session=warn", "off"] {
         let checked = wheel()
-            .arg("--config")
+            .args(["config", "check", "--config"])
             .arg(&generated)
-            .arg("--check")
             .env("RUST_LOG", filter)
             .output()
             .unwrap();
@@ -152,12 +167,67 @@ fn logging_filter_comes_from_rust_log() {
         );
     }
     let invalid = wheel()
-        .arg("--config")
+        .args(["config", "check", "--config"])
         .arg(&generated)
-        .arg("--check")
         .env("RUST_LOG", "wheel=invalid_level")
         .output()
         .unwrap();
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid RUST_LOG filter"));
+}
+
+#[test]
+fn management_commands_do_not_require_a_config() {
+    let directory = tempfile::tempdir().unwrap();
+    let status = wheel()
+        .args(["driver", "status", "usbip"])
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("USB/IP prerequisites:"));
+    assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
+
+    // Invalid config fails before service registration on every platform.
+    let install = wheel()
+        .args(["service", "install", "--config", "missing.toml"])
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    assert!(!install.status.success());
+    assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn missing_config_reports_path_and_how_to_generate_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing 配置.toml");
+    for command in [vec![], vec!["config", "check"], vec!["service", "install"]] {
+        let result = wheel()
+            .args(command)
+            .arg("--config")
+            .arg(&missing)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("configuration file not found"), "{error}");
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+        assert!(error.contains("wheel config generate"), "{error}");
+        assert!(!missing.exists());
+    }
+}
+
+#[test]
+fn no_arguments_attempts_foreground_start_with_default_config() {
+    let directory = tempfile::tempdir().unwrap();
+    let result = wheel().current_dir(directory.path()).output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("configuration file not found"), "{error}");
+    assert!(
+        error.contains(&directory.path().join("wheel.toml").display().to_string()),
+        "{error}"
+    );
+    assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
 }

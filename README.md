@@ -40,7 +40,7 @@ cargo build -p hamster-wheel --release
 2. 生成配置
 
 ```
-wheel --generate-config
+wheel config generate
 ```
 
 获取配置中的密钥信息用于主控端连接
@@ -48,7 +48,7 @@ wheel --generate-config
 3. (可选，仅 Windows) 安装 USB 驱动
 
 ```
-wheel --install-usb-driver
+wheel driver install usbip
 ```
 
 4. 运行
@@ -56,6 +56,8 @@ wheel --install-usb-driver
 ```
 wheel
 ```
+
+可注册服务自动启动：`wheel service install --config wheel.toml`，再运行 `wheel service start`。查询使用 `wheel service status`，停止/卸载使用 `wheel service stop` 和 `wheel service uninstall`。Linux 为 systemd 用户服务，Windows 为原生 SCM 服务（需管理员终端）；详细限制和日志位置见 [wheel 文档](crates/hamster-wheel/README.md)。
 
 ## 主控端
 

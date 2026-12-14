@@ -29,26 +29,26 @@ serde = { workspace = true, features = ["std"] }
 ffmpeg-next = { workspace = true }
 toml = "1.2.3"
 compio = { version = "0.19.2", default-features = false, features = ["net", "time", "polling", "runtime"] }
-async-channel = "2"
+async-channel = { workspace = true }
 ctrlc = { version = "3", features = ["termination"] }
-futures-lite = "2"
+futures-lite = { workspace = true }
 tracing = { workspace = true, features = ["std", "attributes"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = { workspace = true, features = ["alloc"] }
 sha2 = { workspace = true }
 getrandom = "0.4"
-mimalloc = "0.1"
+mimalloc = { version = "0.1", features = ["override"] }
 hostname = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", optional = true, features = ["Win32_Graphics_Gdi", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Foundation"] }
 wasapi = { version = "0.28", optional = true }
-windows-sys = { version = "0.101.0", default-features = false, optional = true, features = ["Win32_Devices_Display", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_System_Registry"] }
+windows-sys = { version = "0.101.0", default-features = false, optional = true, features = ["Win32_Devices_Display", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_System_Services", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_Environment", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Memory", "Win32_System_JobObjects"] }
 
 [dev-dependencies]
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-async-io = { version = "2", optional = true }
+async-io = { workspace = true, optional = true }
 ashpd = { version = "0.14.3", optional = true, default-features = false, features = ["async-io", "screencast"] }
 pipewire = { version = "0.10.1", optional = true }

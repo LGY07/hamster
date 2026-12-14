@@ -8,6 +8,10 @@ use alloc::{string::String, vec::Vec};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+pub use crate::transport::{
+    CongestionAlgorithm, DirectionConfig, FecConfig, TransportCapabilities, TransportConfig,
+};
+
 pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -106,6 +110,7 @@ pub struct Offer {
     pub video: VideoFormat,
     pub audio: AudioFormat,
     pub permissions: Permissions,
+    pub transport: crate::transport::TransportConfig,
 }
 #[cfg(feature = "alloc")]
 impl Offer {
@@ -119,12 +124,14 @@ impl Offer {
                 "version or video capabilities invalid".into(),
             ));
         }
+        self.transport.validate()?;
         self.video.validate()?;
         self.audio.validate()
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Negotiated {
+    pub transport: crate::transport::TransportConfig,
     pub encryption: Encryption,
     pub video: VideoFormat,
     pub audio: AudioFormat,
@@ -154,6 +161,7 @@ impl From<&Offer> for Negotiated {
             video: request.video.clone(),
             audio: request.audio.clone(),
             permissions: request.permissions,
+            transport: request.transport,
         }
     }
 }
@@ -167,6 +175,7 @@ pub struct Capabilities {
     pub encryption_modes: Vec<Encryption>,
     /// Effective host-authorized capabilities, limited by actual device/backend support.
     pub input: Permissions,
+    pub transport: crate::transport::TransportCapabilities,
 }
 #[cfg(feature = "alloc")]
 impl Capabilities {
@@ -181,11 +190,12 @@ impl Capabilities {
         {
             return Err(Error::Protocol("invalid host capabilities".into()));
         }
-        Ok(())
+        self.transport.validate()
     }
     pub fn select(&self, request: &Offer) -> Result<Negotiated> {
         self.validate()?;
         request.validate()?;
+        self.transport.select(&request.transport)?;
         if !self.video_codecs.contains(&request.video.codec)
             || !self.audio_codecs.contains(&request.audio.codec)
             || !self.encryption_modes.contains(&request.encryption)

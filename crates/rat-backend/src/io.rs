@@ -3,7 +3,7 @@ pub use rat_core::io::*;
 #[cfg(any(feature = "async-net", feature = "tokio", feature = "compio"))]
 use std::{io, net::SocketAddr, time::Duration};
 
-#[cfg(any(feature = "async-net", feature = "tokio", feature = "compio"))]
+#[cfg(any(feature = "async-net", feature = "tokio"))]
 macro_rules! socket_wrapper {
     ($name:ident, $inner:ty) => {
         pub struct $name(pub $inner);
@@ -28,7 +28,38 @@ macro_rules! socket_wrapper {
 #[cfg(feature = "async-net")]
 socket_wrapper!(AsyncNetUdpSocket, ::async_net::UdpSocket);
 #[cfg(feature = "compio")]
-socket_wrapper!(CompioUdpSocket, ::compio::net::UdpSocket);
+type CompioReceive =
+    std::pin::Pin<Box<dyn std::future::Future<Output = BufResult<(usize, SocketAddr), Vec<u8>>>>>;
+/// Retains an owned receive across cancellation (including pacing deadlines).
+#[cfg(feature = "compio")]
+pub struct CompioUdpSocket {
+    socket: std::rc::Rc<::compio::net::UdpSocket>,
+    receive: std::cell::RefCell<Option<CompioReceive>>,
+    buffer: std::cell::RefCell<Vec<u8>>,
+}
+#[cfg(feature = "compio")]
+impl CompioUdpSocket {
+    pub async fn bind(address: SocketAddr) -> io::Result<Self> {
+        Ok(::compio::net::UdpSocket::bind(address).await?.into())
+    }
+}
+#[cfg(feature = "compio")]
+impl From<::compio::net::UdpSocket> for CompioUdpSocket {
+    fn from(socket: ::compio::net::UdpSocket) -> Self {
+        Self {
+            socket: std::rc::Rc::new(socket),
+            receive: Default::default(),
+            buffer: std::cell::RefCell::new(vec![0; 65536]),
+        }
+    }
+}
+#[cfg(feature = "compio")]
+impl std::ops::Deref for CompioUdpSocket {
+    type Target = ::compio::net::UdpSocket;
+    fn deref(&self) -> &Self::Target {
+        &self.socket
+    }
+}
 #[cfg(feature = "tokio")]
 socket_wrapper!(TokioUdpSocket, ::tokio::net::UdpSocket);
 
@@ -64,25 +95,55 @@ impl UdpSocket for CompioUdpSocket {
         Self::bind(address).await
     }
     async fn connect(&self, peer: SocketAddr) -> io::Result<()> {
-        self.0.connect(peer).await
+        self.socket.connect(peer).await
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.local_addr()
+        self.socket.local_addr()
     }
     fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.0.peer_addr()
+        self.socket.peer_addr()
     }
     async fn send<B: IoBuf>(&self, buffer: B) -> BufResult<usize, B> {
-        self.0.send(buffer).await
+        self.socket.send(buffer).await
     }
     async fn send_to<B: IoBuf>(&self, buffer: B, peer: SocketAddr) -> BufResult<usize, B> {
-        self.0.send_to(buffer, peer).await
+        self.socket.send_to(buffer, peer).await
     }
     async fn recv<B: IoBufMut>(&self, buffer: B) -> BufResult<usize, B> {
-        self.0.recv(buffer).await
+        let BufResult(result, buffer) = <Self as UdpSocket>::recv_from(self, buffer).await;
+        BufResult(result.map(|(n, _)| n), buffer)
     }
-    async fn recv_from<B: IoBufMut>(&self, buffer: B) -> BufResult<(usize, SocketAddr), B> {
-        self.0.recv_from(buffer).await
+    #[allow(unsafe_code)]
+    async fn recv_from<B: IoBufMut>(&self, mut buffer: B) -> BufResult<(usize, SocketAddr), B> {
+        let BufResult(result, bytes) = std::future::poll_fn(|cx| {
+            let mut pending = self.receive.borrow_mut();
+            if pending.is_none() {
+                let socket = self.socket.clone();
+                let mut bytes = std::mem::take(&mut *self.buffer.borrow_mut());
+                bytes.resize(65536, 0);
+                *pending = Some(Box::pin(async move { socket.recv_from(bytes).await }));
+            }
+            let polled = pending.as_mut().unwrap().as_mut().poll(cx);
+            if polled.is_ready() {
+                *pending = None;
+            }
+            polled
+        })
+        .await;
+        let result = result.and_then(|(n, peer)| {
+            let target = buffer.ensure_init();
+            if n > target.len() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            target[..n].copy_from_slice(&bytes[..n]);
+            // SAFETY: ensure_init initialized the capacity and n was checked against it.
+            unsafe {
+                buffer.advance_to(n);
+            }
+            Ok((n, peer))
+        });
+        *self.buffer.borrow_mut() = bytes;
+        BufResult(result, buffer)
     }
 }
 
@@ -192,5 +253,48 @@ mod tests {
         ));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(dropped.get());
+    }
+    #[cfg(feature = "compio")]
+    #[test]
+    fn compio_receive_survives_cancelled_timeout_and_delivers_once() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let receiver = CompioUdpSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let sender = CompioUdpSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let pending = CompioTimer::timeout(
+                Duration::from_millis(2),
+                UdpSocket::recv_from(&receiver, vec![0; 1201]),
+            )
+            .await;
+            assert!(pending.is_err());
+            UdpSocket::send_to(
+                &sender,
+                vec![1, 2, 3],
+                UdpSocket::local_addr(&receiver).unwrap(),
+            )
+            .await
+            .0
+            .unwrap();
+            CompioTimer::sleep(Duration::from_millis(5)).await;
+            let BufResult(result, bytes) = CompioTimer::timeout(
+                Duration::from_secs(1),
+                UdpSocket::recv_from(&receiver, vec![0; 1201]),
+            )
+            .await
+            .unwrap();
+            let (n, _) = result.unwrap();
+            assert_eq!(&bytes[..n], &[1, 2, 3]);
+            assert!(
+                CompioTimer::timeout(
+                    Duration::from_millis(2),
+                    UdpSocket::recv_from(&receiver, vec![0; 1201])
+                )
+                .await
+                .is_err()
+            );
+        });
     }
 }
