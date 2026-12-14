@@ -12,8 +12,9 @@ use windows::{
 use windows_sys::Win32::{
     Graphics::{
         Dwm::DwmIsCompositionEnabled,
-        Gdi::{GdiFlush, UpdateWindow},
+        Gdi::{BLACK_BRUSH, GdiFlush, GetStockObject, UpdateWindow},
     },
+    System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*, Shutdown::LockWorkStation},
     UI::WindowsAndMessaging::*,
 };
 
@@ -89,6 +90,8 @@ struct Output {
     original_mute: bool,
     changed_mute: bool,
     black: bool,
+    monitor_power_requested: bool,
+    initial_privacy: Option<PrivacyState>,
     device_id: String,
 }
 impl Output {
@@ -111,8 +114,26 @@ impl Output {
             endpoint.Activate(CLSCTX_ALL, None).map_err(failure)?
         };
         let original_mute = unsafe { volume.GetMute().map_err(failure)?.as_bool() };
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        // SS_BLACKRECT paints a solid black client area without a custom window procedure.
+        let class: Vec<u16> = "HamsterPrivacyOutput\0".encode_utf16().collect();
+        let instance = unsafe { GetModuleHandleW(ptr::null()) };
+        if instance.is_null() {
+            return Err(os_error());
+        }
+        // DefWindowProc handles SC_MONITORPOWER; STATIC's control procedure is
+        // not a display power endpoint. The class brush paints opaque black.
+        let window_class = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            hbrBackground: unsafe { GetStockObject(BLACK_BRUSH) },
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&window_class) } == 0
+            && std::io::Error::last_os_error().raw_os_error() != Some(1410)
+        // class already exists
+        {
+            return Err(os_error());
+        }
         // WS_EX_TRANSPARENT + NOACTIVATE keeps remote input directed at the underlying desktop.
         let window = unsafe {
             CreateWindowExW(
@@ -123,14 +144,14 @@ impl Output {
                     | WS_EX_LAYERED,
                 class.as_ptr(),
                 ptr::null(),
-                WS_POPUP | 4,
+                WS_POPUP,
                 0,
                 0,
                 1,
                 1,
                 ptr::null_mut(),
                 ptr::null_mut(),
-                ptr::null_mut(),
+                instance,
                 ptr::null(),
             )
         };
@@ -143,6 +164,8 @@ impl Output {
             original_mute,
             changed_mute: false,
             black: false,
+            monitor_power_requested: false,
+            initial_privacy: None,
             device_id,
         };
         if unsafe { SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA) } == 0 {
@@ -208,6 +231,29 @@ impl Output {
         }
         Ok(())
     }
+    fn monitor_power(&mut self, off: bool) {
+        // Keep the capture-excluded overlay in place even if the driver ignores
+        // this request or remote/local input subsequently wakes the displays.
+        // Remember attempted power-off too: a timeout does not prove it failed.
+        self.monitor_power_requested = off;
+        let mut result = 0;
+        // SAFETY: Our window is owned by this thread and uses DefWindowProc.
+        // No broadcast to third-party applications or repeated forced power-off.
+        let delivered = unsafe {
+            SendMessageTimeoutW(
+                self.window,
+                WM_SYSCOMMAND,
+                SC_MONITORPOWER as usize,
+                if off { 2 } else { -1 },
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                200,
+                &mut result,
+            )
+        };
+        if delivered == 0 {
+            tracing::warn!(off, error = %std::io::Error::last_os_error(), "monitor power request failed; privacy overlay remains authoritative");
+        }
+    }
     fn apply(&mut self, wanted: PrivacyState) -> Result<PrivacyState> {
         let previous = self.state()?;
         // Snapshot at the first change, rather than when the daemon starts listening.
@@ -232,6 +278,12 @@ impl Output {
             if applied != wanted {
                 return Err(failure("output state did not match request"));
             }
+            // Apply power changes only after the overlay and audio transaction
+            // succeeds. PrivacyApplied reports the overlay, not hardware power.
+            if wanted.black_screen != previous.black_screen {
+                self.monitor_power(wanted.black_screen);
+            }
+            self.initial_privacy.get_or_insert(wanted);
             Ok(applied)
         })();
         if result.is_err() {
@@ -253,6 +305,14 @@ impl Output {
 }
 impl Drop for Output {
     fn drop(&mut self) {
+        if self.initial_privacy.is_some_and(|state| state.black_screen)
+            && let Err(error) = lock_workstation()
+        {
+            tracing::error!(%error, "failed to lock privacy session on disconnect");
+        }
+        if self.monitor_power_requested {
+            self.monitor_power(false);
+        }
         // Restore the actual endpoint state captured before this session changed it.
         if self.changed_mute
             && let Err(error) = unsafe { self.volume.SetMute(self.original_mute, ptr::null()) }
@@ -264,7 +324,52 @@ impl Drop for Output {
         }
     }
 }
+
+fn lock_workstation() -> Result<()> {
+    // SAFETY: Requests locking the calling process's interactive session.
+    if unsafe { LockWorkStation() } == 0 {
+        return Err(os_error());
+    }
+    // LockWorkStation is asynchronous. Keep the overlay until Windows confirms
+    // the session is locked, with a deadline so shutdown cannot hang forever.
+    let started = std::time::Instant::now();
+    loop {
+        let mut buffer = ptr::null_mut();
+        let mut bytes = 0;
+        // SAFETY: WTS allocates this buffer; inspect it only after checking the
+        // returned size and release it with WTSFreeMemory on every path.
+        let locked = unsafe {
+            let queried = WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut bytes,
+            );
+            let locked = queried != 0
+                && !buffer.is_null()
+                && bytes as usize >= std::mem::size_of::<WTSINFOEXW>()
+                && {
+                    let info = &*buffer.cast::<WTSINFOEXW>();
+                    info.Level == 1
+                        && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+                };
+            if !buffer.is_null() {
+                WTSFreeMemory(buffer.cast());
+            }
+            locked
+        };
+        if locked {
+            return Ok(());
+        }
+        if started.elapsed() >= Duration::from_secs(2) {
+            return Err(failure("timed out waiting for workstation lock"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 fn run(rx: mpsc::Receiver<Request>, ready: &mpsc::SyncSender<Result<()>>) -> Result<()> {
+    let _user = super::windows::desktop::console_user()?;
     wasapi::initialize_mta().ok().map_err(failure)?;
     let _com = Com;
     let _dpi = super::windows::DpiContext::physical_pixels()?;
@@ -385,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "briefly covers the interactive desktop and changes endpoint mute"]
+    #[ignore = "covers the desktop, requests display sleep, changes mute, and locks Windows on cleanup"]
     fn real_privacy_excludes_blackout_from_capture_and_restores_mute() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter("hamster_wheel=debug")

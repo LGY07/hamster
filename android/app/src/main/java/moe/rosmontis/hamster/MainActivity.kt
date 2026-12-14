@@ -861,7 +861,6 @@ private fun AdvancedStreamControls(draft: AdvancedStreamSettings, change: (Advan
         DecimalStreamOption("丢包退让窗口乘数", draft.lossBackoffMultiplier) { change(draft.copy(lossBackoffMultiplier = it)) }
         NumericOption("RTT 平滑时间（ms）", draft.rttSmoothingMs, { change(draft.copy(rttSmoothingMs = it)) })
         draft.validationError()?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        OutlinedButton(onClick = { change(AdvancedStreamSettings()) }) { Text("恢复默认") }
     }
 }
 

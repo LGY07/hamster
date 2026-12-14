@@ -43,6 +43,20 @@ pub async fn run_with_shutdown(config: Config, stop: Receiver<()>) -> Result<()>
     match kind {
         #[cfg(all(target_os = "windows", feature = "windows"))]
         backend::BackendKind::Windows => {
+            if backend::windows::desktop::local_system()? {
+                let session = backend::windows::desktop::session_id()?;
+                if session == 0 {
+                    return Err(Error::Unsupported("screen capture cannot run in Session 0; use wheel service start to launch the background daemon in the console session".into()));
+                }
+                tracing::info!(
+                    session,
+                    "LocalSystem token detected; secure desktop capture enabled"
+                );
+            } else {
+                tracing::warn!(
+                    "ordinary desktop permissions; lock/UAC desktops require wheel service start (LocalSystem); no automatic elevation"
+                );
+            }
             if config.token.iter().any(|token| token.permissions.usb)
                 && hamster_device::usbip::UsbIpBridge::system()?.is_none()
             {
@@ -132,7 +146,6 @@ async fn accept<B: PlatformBackend + 'static>(
         },
     };
     let listener = HostBuilder::new(host)
-        .stream_config(config.stream)
         .video(Backends(
             Backends(
                 backend.video_backend::<Hevc>(),

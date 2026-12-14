@@ -19,8 +19,6 @@ pub struct Config {
     pub token: Vec<TokenConfig>,
     #[serde(default)]
     pub daemon: Daemon,
-    #[serde(default)]
-    pub stream: rat_session::transport::StreamConfig,
 }
 
 // Deliberately no Debug: credentials and their contents must not appear in diagnostics.
@@ -117,7 +115,6 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.stream.validate()?;
         rat_core::config::HostConfig {
             name: self.daemon.name.clone(),
             bind: self.daemon.bind,
@@ -216,7 +213,13 @@ mod tests {
         c.daemon.accept_timeout_secs = 0;
         assert!(c.validate().is_err());
         let text = generate_example_config().unwrap();
-        for line in ["encryption = 'none'", "[stream.video]\ncodec = 'hevc'"] {
+        for line in [
+            "encryption = 'none'",
+            "[stream]",
+            "[stream]\nreassembly_timeout_ms = 500",
+            "[stream.video]\ncodec = 'hevc'",
+            "[stream.transport_capabilities]\ncdg = false\nrs = false\nmax_data_shards = 32\nmax_parity_shards = 8",
+        ] {
             assert!(Config::parse(&format!("{}\n{}", text.as_str(), line)).is_err());
         }
     }

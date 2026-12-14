@@ -5,9 +5,30 @@
 
 
 
+## wheel 移除 stream 配置（2026-12-15，当前）
+
+- 用户要求串流策略只由主控端选择。wheel Config 删除 stream 字段/validate 调用，daemon 不再将本地 stream 注入 HostBuilder；使用内置默认能力验证主控 Selection。生成配置删除 stream.transport_capabilities，wheel TOML 仅 daemon/token，旧 stream（含空节、参数和能力上限）由 deny_unknown_fields 拒绝，新增拒绝回归覆盖。SDK 的宿主能力限制与流配置 API 保留，协议线格式不变，README/协议文档已同步。本机 wheel.toml 原本无 stream，未改用户文件或凭据。
+- Windows wheel Release 测试17单元/4二进制单元/7 CLI通过（9硬件 ignored），严格all-targets Clippy --no-deps、格式检查与Release构建通过；日志android/build/wheel-remove-stream-{test,clippy,fmt,build}.log。未重启运行中主机或服务，无实机串流测试。
+
+## Windows 安全桌面与关屏修正（2026-12-15，当前）
+
+- 保留无参数前台监听/采集行为，不自动提权；启动检查 LocalSystem 和进程 Session，SYSTEM 在 Session 0 直接串流返回明确错误，普通权限提示安全桌面需服务。service install 仍验证并注册当前 exe/配置绝对路径，不复制、不覆盖服务，账户仍 LocalSystem。SCM broker 改为复制自身 SYSTEM 主令牌、启用 SeTcb、设置并核对活动控制台 SessionId，以 CREATE_NO_WINDOW 在 winsta0/default 启动同一 exe 的 daemon；不使用其他进程令牌、不抢焦点。仍为后台服务代理+完整 daemon，不新增采集助手/IPC。
+- 新增 windows/desktop.rs 共用身份检查与输入桌面句柄封装，名称固定缓冲避免逐事件堆分配。采集线程逐帧检查输入桌面，切换时销毁 DXGI/GDI 后 SetThreadDesktop 重绑，退出前恢复原桌面并释放句柄；暂态 I/O 错误发送全黑帧并重试、聚合警告，不重复旧桌面画面；GPU/配置等永久错误仍传播。输入线程切换前释放按键/触摸资源，再重绑并丢弃触发切换的单项事件，触摸不可用时保留键鼠；尚无跨桌面整批队列代次标记。未实现 SAS/Ctrl+Alt+Delete，也不支持 RDP 多会话。
+- SYSTEM 音频线程与独立 Default 桌面隐私线程按需模拟当前会话用户以访问用户端点，身份作用域不跨线程。SYSTEM 音频端点不可用时发静音维持协商、2 秒后重试；一次性 ready 接收端在恢复时已关闭不当成错误。隐私仍留在 Default 桌面，启动隐私断连锁屏策略保留。
+- 修正未实际关屏的请求路径：从系统桌面 HWND 改为自有窗口的 DefWindowProc 处理 SC_MONITORPOWER，并注册纯黑背景类，保留透明命中/不激活/采集排除。发出请求不等于验证物理关屏，被输入唤醒时保留遮罩、不循环强制关屏。历史“系统桌面窗口/200 ms 有界等待”不再代表当前实现（同线程窗口过程不受 SendMessageTimeout 超时保障）。
+- Windows wheel Release 非交互测试17单元/4二进制单元/7 CLI通过，9硬件项 ignored；all-targets严格Clippy --no-deps、格式检查及Release构建通过，日志android/build/secure-desktop-{test,clippy,fmt,build}.log。未安装/启停服务、未锁屏/UAC/关屏，未改用户配置。SYSTEM 启动、实际安全桌面采集/键鼠解锁/切换/端点恢复与显示器休眠仍需实机验证，不把静态检查当作已实测支持。wheel README已更新，协议字段及Android不变。
+
+## 启动黑屏隐私会话断连锁屏（2026-12-14，当前）
+
+- Windows wheel 以首次成功应用的 PrivacyState.black_screen 记录会话退出策略；首次开启黑屏时，正常退出、断连、错误清理均在 Output 析构中请求 LockWorkStation，并通过 WTS 会话状态最多等待 2 秒确认锁定，再亮屏/恢复静音/销毁遮罩。后续隐私切换不改初始策略，仅静音不锁屏；未应用隐私请求不锁屏。锁屏失败/确认超时记录错误但仍完成清理，不保证强杀锁屏。Android 启动请求顺序及协议字段不变，协议文档已同步。
+- Windows Release 非交互测试、严格 Clippy --no-deps、格式检查与 Release 构建通过，日志 android/build/privacy-lock-{test,clippy,fmt,build}.log。硬件测试保持 ignored，并标注将关屏和锁屏；未实际锁屏、未重启当前主机，真实断连锁屏和锁定后恢复待手测。
+## Windows 隐私优先关屏（2026-12-14，当前）
+
+- wheel 在黑屏遮罩及静音事务成功后，通过系统桌面窗口发送 SC_MONITORPOWER 休眠请求（200 ms 有界等待）；关屏失败不撤销遮罩，不广播至第三方窗口、不循环强制关屏。显示器被输入唤醒时仍显示现有采集排除遮罩。取消隐私及 Output 清理时请求亮屏，尝试关屏超时也保留恢复责任；不新增客户端选项或协议字段，PrivacyApplied 仅确认遮罩，不验证硬件电源。
+- Windows wheel Release 非交互测试、all-targets 严格 Clippy --no-deps 与 Release 构建通过，日志 android/build/privacy-monitor-{test,clippy,build}.log。硬件测试保持 ignored，未实际关屏、未重启运行中的主机；关屏期间 DXGI/GDI 采集连续性、远程输入唤醒与实际恢复待用户手测。协议文档已同步语义，强杀恢复仍无保证。
 ## 实例编辑页面（2026-12-14，当前）
 
-- 实例与默认串流配置共用ConfigurationActions：右下角恢复按钮常显，有修改时保存勾在其上方出现。两个共用扩展悬浮按钮均为图标加文字，下方“默认”、上方“保存”。实例恢复当前全局ConnectionSettings但保留编辑中的endpoint及名称/密钥；全局恢复ConnectionSettings内置预设并保留endpoint。恢复只更新草稿，不即时保存，仍受未保存退出确认保护；两按钮留白、键盘避让及无障碍说明均保留。assembleDebug/lintDebug和diff检查通过，APK安装Success；日志configuration-restore-actions{,-install}.log；按钮文字版再次通过assembleDebug/lintDebug与diff检查并安装Success，日志configuration-action-labels{,-install}.log。未自动打开界面。
+- 实例与默认串流配置共用ConfigurationActions：右下角恢复按钮常显，有修改时保存勾在其上方出现。两个共用扩展悬浮按钮均为图标加文字，下方“默认”、上方“保存”。高级配置内旧的“恢复默认”按钮已删除，统一使用页面悬浮恢复入口；assembleDebug/lintDebug通过并安装Success，日志remove-duplicate-reset{,-install}.log，未打开界面。实例恢复当前全局ConnectionSettings但保留编辑中的endpoint及名称/密钥；全局恢复ConnectionSettings内置预设并保留endpoint。恢复只更新草稿，不即时保存，仍受未保存退出确认保护；两按钮留白、键盘避让及无障碍说明均保留。assembleDebug/lintDebug和diff检查通过，APK安装Success；日志configuration-restore-actions{,-install}.log；按钮文字版再次通过assembleDebug/lintDebug与diff检查并安装Success，日志configuration-action-labels{,-install}.log。未自动打开界面。
 
 - 默认串流配置同样使用进入时快照与本地草稿，不再随控件变化即时调用model.settings。仅有修改时显示右下角勾选FAB，校验成功后保存并返回设置；恢复原值隐藏。顶部返回、系统/预测返回及底部导航切换统一拦截未保存修改，确认放弃才执行原导航，继续编辑保留草稿。默认配置版本assembleDebug/lintDebug和diff检查通过，APK安装Success，日志defaults-dirty-save{,-install}.log；未自动打开界面。
 

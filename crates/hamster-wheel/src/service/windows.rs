@@ -1,4 +1,4 @@
-//! LocalSystem SCM broker. Capture/input always run under the console user's token.
+//! LocalSystem SCM broker. The daemon runs as SYSTEM in the console session.
 use crate::{Error, Result, config::Config};
 use std::{
     ffi::{OsStr, c_void},
@@ -23,12 +23,16 @@ use windows_sys::Win32::{
         WAIT_TIMEOUT,
     },
     Security::{
-        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
+        AdjustTokenPrivileges, Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        DuplicateTokenEx, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+        SE_PRIVILEGE_ENABLED, SE_TCB_NAME, SECURITY_ATTRIBUTES, SecurityImpersonation,
+        SetTokenInformation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
+        TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrimary, TokenSessionId,
     },
     System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
         JobObjects::*,
-        RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
+        RemoteDesktop::WTSGetActiveConsoleSessionId,
         Services::*,
         Threading::*,
     },
@@ -274,7 +278,7 @@ fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
     report(handle, SERVICE_RUNNING, 0)?;
     log(
         &mut file,
-        "SCM broker running; waiting for a logged-in console user",
+        "SCM broker running; waiting for a console session",
     );
     let mut child: Option<DesktopProcess> = None;
     while !STOP.load(Ordering::Acquire) {
@@ -328,11 +332,93 @@ struct DesktopProcess {
 
 impl DesktopProcess {
     fn start(session: u32, config: &Path) -> Result<Self> {
+        if !crate::backend::windows::desktop::local_system()? {
+            return Err(Error::Unsupported(
+                "SCM broker must run as LocalSystem to start a secure desktop daemon".into(),
+            ));
+        }
+        // Duplicate our own SYSTEM token, never a token from another process.
         let mut token = null_mut();
-        if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_PRIVILEGES,
+                &mut token,
+            )
+        } == 0
+        {
             return Err(std::io::Error::last_os_error().into());
         }
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut privilege = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES::default()],
+        };
+        if unsafe { LookupPrivilegeValueW(null(), SE_TCB_NAME, &mut privilege.Privileges[0].Luid) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if unsafe {
+            AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                0,
+                &privilege,
+                0,
+                null_mut(),
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if unsafe { GetLastError() } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut primary = null_mut();
+        if unsafe {
+            DuplicateTokenEx(
+                token.as_raw_handle(),
+                TOKEN_ALL_ACCESS,
+                null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(primary) };
+        if unsafe {
+            SetTokenInformation(
+                token.as_raw_handle(),
+                TokenSessionId,
+                &session as *const _ as *const c_void,
+                std::mem::size_of_val(&session) as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut actual_session = u32::MAX;
+        let mut returned = 0;
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenSessionId,
+                &mut actual_session as *mut _ as *mut c_void,
+                std::mem::size_of_val(&actual_session) as u32,
+                &mut returned,
+            )
+        } == 0
+            || actual_session != session
+        {
+            return Err(Error::Backend(
+                "SYSTEM daemon token has incorrect session".into(),
+            ));
+        }
         let mut random = [0u8; 16];
         getrandom::fill(&mut random)
             .map_err(|_| Error::Backend("could not create shutdown event name".into()))?;

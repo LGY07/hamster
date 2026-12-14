@@ -10,21 +10,31 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
+pub(crate) mod desktop;
 mod dxgi;
 mod gpu;
 pub use gpu::select_capture_gpu;
 
 pub struct WindowsBackend {
     gpu: Option<WindowsGpu>,
-    input: WindowsDevice,
+    input: Option<WindowsDevice>,
+    input_desktop: Option<desktop::Desktop>,
+    original_desktop: usize,
+    touchscreen: bool,
     usb: Option<hamster_device::usbip::UsbIpBridge>,
     privacy: Option<super::privacy_windows::Privacy>,
 }
 impl WindowsBackend {
     pub fn new(gpu: Option<WindowsGpu>) -> Result<Self> {
+        let input = WindowsDevice::new()?;
+        let touchscreen = input.capabilities().touchscreen;
+        drop(input);
         Ok(Self {
             gpu,
-            input: WindowsDevice::new()?,
+            input: None,
+            input_desktop: None,
+            original_desktop: 0,
+            touchscreen,
             usb: hamster_device::usbip::UsbIpBridge::system()?,
             privacy: match super::privacy_windows::Privacy::new() {
                 Ok(privacy) => Some(privacy),
@@ -34,6 +44,74 @@ impl WindowsBackend {
                 }
             },
         })
+    }
+    fn input(&mut self, event: &InputEvent) -> Result<()> {
+        if self.original_desktop == 0 {
+            self.original_desktop = desktop::current_thread();
+        }
+        let next = desktop::Desktop::input()
+            .map_err(|error| Error::Unsupported(format!("input desktop unavailable: {error}")))?;
+        let changed = self
+            .input_desktop
+            .as_ref()
+            .is_some_and(|current| !current.same(&next));
+        if self
+            .input_desktop
+            .as_ref()
+            .is_none_or(|current| !current.same(&next))
+        {
+            // Release/destroy synthetic pointer resources before rebinding.
+            self.input.take();
+            next.bind().map_err(|error| {
+                Error::Unsupported(format!("cannot bind input desktop: {error}"))
+            })?;
+            self.input_desktop = Some(next);
+        }
+        if self.input.is_none() {
+            self.input = Some(match WindowsDevice::new() {
+                Ok(input) => input,
+                Err(error) => {
+                    tracing::warn!(%error, "synthetic touch unavailable on input desktop; keyboard and mouse remain available");
+                    WindowsDevice::default()
+                }
+            });
+        }
+        if changed {
+            // The triggering event may have been queued for the previous desktop.
+            return Ok(());
+        }
+        if !self
+            .input
+            .as_ref()
+            .expect("input initialized")
+            .capabilities()
+            .touchscreen
+            && matches!(
+                event,
+                InputEvent::Touchscreen(_)
+                    | InputEvent::Touchpad {
+                        event: rat_core::input::TouchpadEvent::Contacts(_),
+                        ..
+                    }
+            )
+        {
+            return Err(Error::Unsupported(
+                "touch contacts unavailable on this desktop; use mouse input".into(),
+            ));
+        }
+        self.input.as_mut().expect("input initialized").apply(event)
+    }
+    fn release_input_state(&mut self) -> Result<()> {
+        self.input
+            .as_mut()
+            .map_or(Ok(()), WindowsDevice::release_all)
+    }
+}
+impl Drop for WindowsBackend {
+    fn drop(&mut self) {
+        self.input.take();
+        desktop::restore(self.original_desktop);
+        self.input_desktop.take();
     }
 }
 type CaptureRequest = (VideoFormat, async_channel::Sender<Result<Vec<u8>>>);
@@ -57,10 +135,37 @@ impl VideoCapture for WindowsCapture {
                 .spawn(move || {
                     // GDI/D3D resources and the !Send scaler stay on this thread.
                     let mut desktop: Option<DesktopCapture> = None;
+                    let original = self::desktop::current_thread();
+                    let mut binding: Option<self::desktop::Desktop> = None;
+                    let mut report = std::time::Instant::now() - std::time::Duration::from_secs(2);
                     while let Ok((format, reply)) = rx.recv_blocking() {
-                        let result = capture_cached_on_gpu(&mut desktop, &format, gpu.as_ref());
+                        let result = (|| {
+                            let next = self::desktop::Desktop::input()?;
+                            if binding.as_ref().is_none_or(|current| !current.same(&next)) {
+                                desktop.take();
+                                next.bind()?;
+                                binding = Some(next);
+                            }
+                            capture_cached_on_gpu(&mut desktop, &format, gpu.as_ref())
+                        })();
+                        let result = match result {
+                            Ok(pixels) => Ok(pixels),
+                            Err(error @ Error::Io(_)) => {
+                                desktop.take();
+                                if report.elapsed() >= std::time::Duration::from_secs(2) {
+                                    tracing::warn!(%error, "desktop capture unavailable; keeping session alive with black frames");
+                                    report = std::time::Instant::now();
+                                }
+                                // Never repeat pixels from a previously accessible desktop.
+                                Ok(vec![0; format.width as usize * format.height as usize * 3])
+                            }
+                            Err(error) => Err(error),
+                        };
                         let _ = reply.try_send(result);
                     }
+                    drop(desktop);
+                    self::desktop::restore(original);
+                    drop(binding);
                 })?,
         );
         self.requests = Some(tx);
@@ -522,15 +627,21 @@ impl HostBackend for WindowsBackend {
         super::no_microphone(f, p)
     }
     fn inject_input(&mut self, event: &InputEvent) -> Result<()> {
-        self.input.apply(event)
+        self.input(event)
     }
     fn release_all(&mut self) -> Result<()> {
-        self.input.release_all()
+        self.release_input_state()
     }
 }
 impl DeviceBackend for WindowsBackend {
     fn capabilities(&self) -> Permissions {
-        let mut capabilities = self.input.capabilities();
+        let mut capabilities = Permissions {
+            keyboard: true,
+            mouse: true,
+            touchpad: true,
+            touchscreen: self.touchscreen,
+            ..Default::default()
+        };
         capabilities.usb = self.usb.is_some();
         capabilities.privacy = self.privacy.is_some();
         capabilities
@@ -560,10 +671,10 @@ impl DeviceBackend for WindowsBackend {
         Ok(())
     }
     fn apply_input(&mut self, input: &TimedInput) -> Result<()> {
-        self.input.apply(&input.event)
+        self.input(&input.event)
     }
     fn release_input(&mut self) -> Result<()> {
-        self.input.release_all()
+        self.release_input_state()
     }
 }
 #[cfg(test)]

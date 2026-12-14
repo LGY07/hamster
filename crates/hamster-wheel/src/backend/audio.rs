@@ -75,7 +75,8 @@ pub async fn start(format: AudioFormat, epoch: Instant) -> Result<Capture> {
         .name("wheel-system-audio".into())
         .spawn(move || {
             #[cfg(all(target_os = "windows", feature = "windows"))]
-            let result = windows_capture(&format, epoch, &cancelled, &delivery, &ready_tx);
+            let result =
+                windows_capture_resilient(&format, epoch, &cancelled, &delivery, &ready_tx);
             #[cfg(all(target_os = "linux", feature = "pipewire-audio"))]
             let result = pipewire::capture(&format, epoch, &cancelled, &delivery, &ready_tx);
             #[cfg(not(any(
@@ -116,6 +117,37 @@ pub async fn start(format: AudioFormat, epoch: Instant) -> Result<Capture> {
 }
 
 #[cfg(all(target_os = "windows", feature = "windows"))]
+fn windows_capture_resilient(
+    format: &AudioFormat,
+    epoch: Instant,
+    stop: &AtomicBool,
+    tx: &Delivery,
+    ready: &Sender<()>,
+) -> Result<()> {
+    let system = super::windows::desktop::local_system()?;
+    loop {
+        let result = windows_capture(format, epoch, stop, tx, ready);
+        if !system || stop.load(Ordering::Acquire) || result.is_ok() {
+            return result;
+        }
+        tracing::warn!(error = %result.unwrap_err(), "user audio unavailable; supplying silence and retrying");
+        // Login/desktop transitions must not prevent the media handshake. Use
+        // normal bounded audio delivery and retry endpoint discovery after 2 s.
+        let _ = ready.try_send(());
+        for _ in 0..100 {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            tx.send(Chunk {
+                timestamp_us: epoch.elapsed().as_micros() as u64,
+                samples: vec![0; frame_bytes(format)],
+            })?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "windows"))]
 fn windows_capture(
     format: &AudioFormat,
     epoch: Instant,
@@ -125,6 +157,7 @@ fn windows_capture(
 ) -> Result<()> {
     use std::collections::VecDeque;
     use wasapi::*;
+    let _user = super::windows::desktop::console_user()?;
     initialize_mta().ok().map_err(failure)?;
     struct Com;
     impl Drop for Com {
@@ -165,7 +198,9 @@ fn windows_capture(
     let reader = client.get_audiocaptureclient().map_err(failure)?;
     client.start_stream().map_err(failure)?;
     let result = (|| {
-        ready.try_send(()).map_err(failure)?;
+        // Readiness is a one-shot startup notification. On endpoint recovery
+        // the receiver has already been consumed/dropped; that is not an error.
+        let _ = ready.try_send(());
         let origin = epoch.elapsed().as_micros() as u64;
         let started = Instant::now();
         let mut frames = 0u64;

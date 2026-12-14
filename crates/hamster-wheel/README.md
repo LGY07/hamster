@@ -2,7 +2,7 @@
 
 默认开启 `ffmpeg-static` feature，使用预先安装的 FFmpeg 静态库（包括所需传递依赖），不自动从源码构建 FFmpeg。Linux 动态链接使用 `cargo build -p hamster-wheel --no-default-features --features wayland`；Windows 动态链接使用 `cargo build -p hamster-wheel --no-default-features --features windows`。静态链接仅针对 FFmpeg，不代表整个程序完全静态链接；开发库和运行时 DLL 的要求适用于动态链接构建。
 
-当前配置包含 daemon、token 及可缺省的 stream，不再包含 backend 小节；旧配置需删除该小节。生成配置的 daemon.name 优先使用有效本机 hostname，读取失败或名称不合法时回退 wheel。Windows/Linux 后端按平台自动选择。
+当前配置仅包含 daemon 和 token，不接受 stream 或 backend 小节；旧配置需删除这些小节。CDG、带宽探测、FEC 与帧组装参数由主控端按方向选择，wheel 声明内置实现支持的能力并验证请求，不提供 TOML 策略或能力上限覆盖。生成配置的 daemon.name 优先使用有效本机 hostname，读取失败或名称不合法时回退 wheel。Windows/Linux 后端按平台自动选择。
 
 Linux 视频捕获使用 ashpd ScreenCast Portal + PipeWire 链接库；监听前通过桌面授权界面选择一个显示器，不再运行 grim。每次重新监听会重新授权，不保存恢复令牌。需要 xdg-desktop-portal、对应桌面 portal backend、PipeWire 及用户 D-Bus 会话。构建需要 PipeWire/SPA 开发包、pkg-config 和 libclang。当前只接收 CPU 映射 BGRA/RGBA，使用最新帧队列并复用静态画面，不支持 DMA-BUF 或多显示器拼接。已通过 Linux x86_64 目标 all-targets 交叉编译检查和严格 Clippy；未验证最终链接或实机采集。
 
@@ -64,8 +64,10 @@ wheel service uninstall
 
 Linux 仅实现 systemd 用户服务，单元写入 `$XDG_CONFIG_HOME/systemd/user/hamster-wheel.service`（未设置时使用 `~/.config`）。使用 `systemctl --user`，不需要 sudo，不安装系统服务、不启用 linger。服务随 `graphical-session.target` 启停；桌面须支持该 target，并向用户服务管理器导入 WAYLAND_DISPLAY、XDG_CURRENT_DESKTOP 等会话环境。Portal 仍会在桌面请求授权，不支持无人登录的屏幕采集。通过 `journalctl --user -u hamster-wheel.service` 查看日志；状态查询也会报告未安装、inactive 或 failed。不实现 OpenRC。
 
-Windows 使用 SCM 原生服务 `HamsterWheel`，自动启动，管理操作须在管理员终端执行；不创建计划任务。LocalSystem 进程只管理生命周期，通过活动控制台用户的 token 在 `winsta0\\default` 启动桌面代理，采集、音频、输入和 USB 转发在该用户权限下运行。未登录时服务等待，控制台会话切换时回收代理，代理失败后以有界间隔重试；不支持 RDP 多会话、登录界面或 UAC 安全桌面串流。status 显示 SCM 服务状态，RUNNING 只代表管理进程运行，不保证桌面代理已连接或正在串流。
+Windows 使用 SCM 原生服务 `HamsterWheel`，自动启动，管理操作须在管理员终端执行；不创建计划任务。服务复制自身的 SYSTEM 主令牌，设置活动控制台 SessionId，在该会话中无窗口启动同一 exe 的 daemon；start 不弹窗、不激活桌面。采集与输入线程检测当前输入桌面，在 Default、锁屏/登录、UAC 安全桌面切换时释放旧资源并重新绑定，暂时无法访问时发送黑帧并重试，不重复上一桌面画面；永久 GPU/配置错误仍传播。SYSTEM 的用户音频线程临时使用当前会话用户身份访问端点，无可用端点时供应静音并定期重试。控制台会话切换时回收 daemon，退出后有界重试；不支持 RDP 多会话或 SendInput 模拟 Ctrl+Alt+Delete。status 的 RUNNING 只代表管理进程运行，不保证已串流。安全桌面的实际采集、键鼠解锁、UAC 切换及音频恢复仍需对应系统和驱动的实机验证。
 
-Windows 在配置文件名后追加 `.service.log` 和 `.agent.log` 保存管理进程和桌面代理日志，故 SYSTEM 与桌面用户都需能读取配置，并在配置所在目录创建各自日志文件。FFmpeg DLL 应随 exe 放置；程序及 DLL 目录不能允许不可信用户修改，因为 SCM 会以 LocalSystem 加载程序。驱动 status 只查询已加载驱动/客户端（Linux 为 vhci sysfs）是否存在，不导入设备，也不保证 OS 权限或端到端转发可用。
+Windows 在配置文件名后追加 `.service.log` 和 `.agent.log` 保存管理进程和桌面代理日志，服务和 daemon 均以 SYSTEM 读取配置并在配置所在目录写入日志。FFmpeg DLL 应随 exe 放置；程序及 DLL 目录不能允许不可信用户修改，因为 SCM 会以 LocalSystem 加载程序。驱动 status 只查询已加载驱动/客户端（Linux 为 vhci sysfs）是否存在，不导入设备，也不保证 OS 权限或端到端转发可用。
 
 配置文件缺失时，默认运行、config check 和 service install 会报告实际查找的绝对路径，并提示使用 config generate 或 --config；不会自动生成凭据。读取权限不足或文件不是 UTF-8 时有专门说明。
+
+直接启动仍在前台监听和采集，不自动提权或安装服务；启动前检查身份，普通用户/管理员只具备普通桌面能力，安全桌面需要 LocalSystem 且处于目标非零 Session。隐私使用独立 Default 桌面遮罩线程，纯黑背景且排除采集；通过自身标准窗口过程处理 SC_MONITORPOWER，尽力请求显示器休眠，被输入唤醒后仍保留遮罩。Windows 不提供该消息已实际关闭硬件的保证，需手测；不循环强制关屏。
