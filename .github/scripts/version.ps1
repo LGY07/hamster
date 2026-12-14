@@ -16,9 +16,10 @@ $safeVersion = $version -replace '[^a-zA-Z0-9._-]', '_'
 $literal = ConvertTo-Json -InputObject ([string]$version) -Compress
 $mainPath = 'crates/hamster-wheel/src/main.rs'
 $main = [IO.File]::ReadAllText((Join-Path $PWD $mainPath))
-$needle = '#[command(version, about ='
-if (!$main.Contains($needle)) { throw 'wheel version declaration changed' }
-[IO.File]::WriteAllText((Join-Path $PWD $mainPath), $main.Replace($needle, "#[command(version = $literal, about ="))
+$versionPattern = '(#\[command\(\s*)version(?=\s*,)'
+if ([regex]::Matches($main, $versionPattern).Count -ne 1) { throw 'wheel version declaration changed' }
+$main = [regex]::Replace($main, $versionPattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $match.Groups[1].Value + "version = $literal" })
+[IO.File]::WriteAllText((Join-Path $PWD $mainPath), $main)
 $gradlePath = Join-Path $PWD 'android/app/build.gradle.kts'
 $gradle = [IO.File]::ReadAllText($gradlePath)
 if ($gradle -notmatch 'versionName = "[^"]*"' -or $gradle -notmatch 'versionCode = \d+') {
