@@ -1,4 +1,4 @@
-package dev.hamster.android
+package moe.rosmontis.hamster
 
 import android.os.Bundle
 import android.widget.Toast

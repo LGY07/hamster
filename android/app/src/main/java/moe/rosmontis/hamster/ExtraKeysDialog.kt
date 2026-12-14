@@ -1,4 +1,4 @@
-package dev.hamster.android
+package moe.rosmontis.hamster
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState

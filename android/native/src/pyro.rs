@@ -27,7 +27,7 @@ fn decoders() -> &'static Mutex<HashMap<i64, PyroWaveDecoder>> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroCreate(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroCreate(
     mut env: EnvUnowned,
     _: JClass,
     json: JString,
@@ -73,7 +73,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroCreate(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroDecode(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroDecode(
     mut env: EnvUnowned,
     _: JClass,
     id: jlong,
@@ -109,7 +109,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroDecode(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroDestroy(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroDestroy(
     _: EnvUnowned,
     _: JClass,
     id: jlong,
@@ -146,7 +146,7 @@ fn decode_pixels(
     Ok(pixels)
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroIsHardware(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroIsHardware(
     _: EnvUnowned,
     _: JClass,
     id: jlong,
@@ -166,7 +166,7 @@ fn decoder_backend(decoder: &PyroWaveDecoder) -> String {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroBackend(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroBackend(
     mut env: EnvUnowned,
     _: JClass,
     id: jlong,

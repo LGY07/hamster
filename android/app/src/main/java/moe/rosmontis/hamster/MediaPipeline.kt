@@ -1,4 +1,4 @@
-package dev.hamster.android
+package moe.rosmontis.hamster
 
 import android.graphics.Bitmap
 import android.graphics.Rect

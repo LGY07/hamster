@@ -221,7 +221,7 @@ async fn relay(capture: &mut impl UsbCapture, message: UsbMessage) -> Result<()>
 }
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_usbBind(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_usbBind(
     mut env: jni::EnvUnowned,
     _: jni::objects::JClass,
     id: jni::sys::jlong,
@@ -243,7 +243,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_usbBind(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_usbChanged(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_usbChanged(
     _: jni::EnvUnowned,
     _: jni::objects::JClass,
     id: jni::sys::jlong,

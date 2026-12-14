@@ -13,7 +13,7 @@ winget install --id Microsoft.OpenJDK.21 -e
 rustup target add aarch64-linux-android
 .\gradlew.bat :app:assembleDebug
 adb install --no-streaming -r app\build\outputs\apk\debug\app-debug.apk
-adb shell am start -n dev.hamster.android/.MainActivity
+adb shell am start -n moe.rosmontis.hamster/.MainActivity
 ```
 
 其他架构按需启用（先安装相应 Rust target），不会自动创建或启动模拟器：
@@ -69,7 +69,7 @@ Rust 测试包含密钥/地址校验、队列上限，以及真实加密 UDP 回
 Debug APK 自带独立 JNI / Keystore / 实例与设备存储、映射解析和采集初始化冒烟检查（测试使用独立存储，不修改用户实例）：
 
 ```powershell
-adb shell am instrument -w dev.hamster.android/.NativeSmokeInstrumentation
+adb shell am instrument -w moe.rosmontis.hamster/.NativeSmokeInstrumentation
 ```
 
 检查输出中的 passed=true。
@@ -79,6 +79,6 @@ adb shell am instrument -w dev.hamster.android/.NativeSmokeInstrumentation
 设置首页的解码后端提供全局优先级，保存后重新探测概览并用于后续连接：PyroWave 为 GPU 优先（初始化失败回退 CPU）/ 仅 GPU / 仅 CPU；HEVC、AV1 为硬件优先 / 仅硬件 / 仅软件。Android 的 HEVC/AV1 使用 MediaCodec，采用与 SDK FFmpeg 一致的策略语义，并未链接 FFmpeg。自动模式会在初始化失败时尝试下一解码器；运行中解码失败会停止会话。概览中 PyroWave 与 HEVC/AV1 使用同一视频图标，PCM 与 Opus 使用同一音频图标。
 Ready、麦克风与 USB 的本轮验证：native 27 项、session 26 项单元通过；native/session 本机及 native Android 目标严格 Clippy、assembleDebug/lintDebug 通过。HA21F8AS 实机 instrumentation passed=true，包含 Surface/PyroWave CPU/AudioTrack 的 Ready 前准备和 AudioRecord 48 kHz 双声道采集。另经独立 rat 测试主机验证 GameSir G7 SE 的真实 USB GET_DESCRIPTOR、接口 0 Claim/Release 和三帧麦克风 Opus 上行解码；未验证手柄按键、震动、持续 USB 数据吞吐或受控端虚拟 USB 驱动。
 
-可选实物测试需显式执行：电脑先运行 `cargo test -p hamster-android-native --test tablet_io -- --ignored --nocapture`，再在同网平板执行 `adb shell am instrument -w -e physical_endpoint 电脑IP:24802 dev.hamster.android/.NativeSmokeInstrumentation` 并确认指定 GameSir 手柄的 OS USB 授权。该短时测试主机只使用公开的隔离测试凭据，不读取用户实例、密钥或存储设备；麦克风检查需要预先授予 RECORD_AUDIO，测试不保存录音。
+可选实物测试需显式执行：电脑先运行 `cargo test -p hamster-android-native --test tablet_io -- --ignored --nocapture`，再在同网平板执行 `adb shell am instrument -w -e physical_endpoint 电脑IP:24802 moe.rosmontis.hamster/.NativeSmokeInstrumentation` 并确认指定 GameSir 手柄的 OS USB 授权。该短时测试主机只使用公开的隔离测试凭据，不读取用户实例、密钥或存储设备；麦克风检查需要预先授予 RECORD_AUDIO，测试不保存录音。
 
 Debug 性能测试可通过 MediaPerformanceInstrumentation 的 bitrate_kbps 覆盖本次码率；pyro_legacy=true 仅用于对照旧 GPU 读回/Bitmap 路径，surface_rebind=true 检查释放后重建与恢复提交。PyroWave 的 rendered 计数表示提交给显示的次数；GPU 路径 output_measurement=gpu_submission，收包到提交的时间不代表 GPU 完成或屏幕延迟。原始性能结果与验证边界见根 AGENTS.md。

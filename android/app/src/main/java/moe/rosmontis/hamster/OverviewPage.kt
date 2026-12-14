@@ -1,4 +1,4 @@
-package dev.hamster.android
+package moe.rosmontis.hamster
 
 import android.os.Build
 import androidx.compose.foundation.layout.*

@@ -79,8 +79,9 @@ jobs:
           $env:PATH = "$prefix/bin$([IO.Path]::PathSeparator)$env:PATH"
           $env:LD_LIBRARY_PATH = "$prefix/lib"
           $features = if ($IsWindows) { 'windows,usbip-win2' } else { 'wayland' }
-          $profileArgs = if ($env:BUILD_PROFILE -eq 'release') { @('--release') } else { @() }
-          cargo build --locked -p hamster-wheel --no-default-features --features $features @profileArgs
+          $cargoArgs = @('build', '--locked', '-p', 'hamster-wheel', '--no-default-features', '--features', $features)
+          if ($env:BUILD_PROFILE -eq 'release') { $cargoArgs += '--release' }
+          cargo @cargoArgs
           if ($LASTEXITCODE -ne 0) { throw 'wheel build failed' }
           $exe = if ($IsWindows) { 'hamster-wheel.exe' } else { 'hamster-wheel' }
           $binary = "target/$env:BUILD_PROFILE/$exe"
@@ -134,6 +135,8 @@ jobs:
           distribution: microsoft
           java-version: '21'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - name: Install Android SDK and NDK
         run: sdkmanager 'platforms;android-37.1' 'build-tools;37.0.0' 'ndk;30.0.16248370'
       - uses: dtolnay/rust-toolchain@stable

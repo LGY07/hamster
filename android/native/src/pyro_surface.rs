@@ -282,7 +282,7 @@ impl Renderer {
     }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroCreateSurface(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroCreateSurface(
     mut env: EnvUnowned,
     _: JClass,
     json: JString,
@@ -322,7 +322,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroCreateSurface(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroRenderSurface(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroRenderSurface(
     mut env: EnvUnowned,
     _: JClass,
     id: jlong,
@@ -356,7 +356,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroRenderSurface(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_pyroDestroySurface(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_pyroDestroySurface(
     _: EnvUnowned,
     _: JClass,
     id: jlong,

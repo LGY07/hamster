@@ -9,6 +9,8 @@ use crate::{Error, Result};
 
 const MSS: f64 = 1200.0;
 const WINDOW: usize = 8;
+const DELAY_BACKOFF_INTERVAL_US: u64 = 500_000;
+const DELAY_GRADIENT_FLOOR_US: i64 = 2_000;
 
 /// All rates include datagram overhead. Bounds are application policy, not estimates.
 #[derive(Debug, Clone, Copy)]
@@ -272,21 +274,23 @@ impl Cdg {
                 .fold((0i64, 0i64), |sum, g| (sum.0 + g.0, sum.1 + g.1));
             let gradient = if gmin > 0 { gmin } else { gmax };
             self.stats.gradient_us = gradient / self.filled as i64;
-            if gmin < -(self.filled as i64 * 1000) {
+            if gmin < -(self.filled as i64 * DELAY_GRADIENT_FLOOR_US) {
                 self.ineffective = 0;
             }
-            // p = 1-exp(-G*g); normalize partial smoothing windows to eight rounds.
+            // Keep probabilistic delay yielding conservative: wireless RTT gradients
+            // often persist briefly after a scheduling spike without sustained queueing.
             let probability = 1.0
-                - (-(gradient.max(0) as f64) * WINDOW as f64 / self.filled as f64 * 42.0
+                - (-(gradient.max(0) as f64) * WINDOW as f64 / self.filled as f64 * 18.0
                     / 1_000_000.0)
                     .exp();
             self.rng ^= self.rng << 13;
             self.rng ^= self.rng >> 7;
             self.rng ^= self.rng << 17;
             // User-space wakeups and wireless scheduling have millisecond noise.
-            // Require a positive mean beyond that floor and space out reductions.
-            if gradient > self.filled as i64 * 1000
-                && now.saturating_sub(self.last_reduction) >= 200_000
+            // Require a sustained mean gradient beyond the noise floor and avoid
+            // repeatedly cutting bitrate during one transient queue episode.
+            if gradient > self.filled as i64 * DELAY_GRADIENT_FLOOR_US
+                && now.saturating_sub(self.last_reduction) >= DELAY_BACKOFF_INTERVAL_US
                 && (self.rng as f64 / u64::MAX as f64) < probability
             {
                 // Never suppress a persistently growing minimum queue delay.
@@ -399,6 +403,30 @@ mod tests {
         assert!(c.stats().delay_backoffs > 0);
         assert!(c.rate() < 10_000_000);
         assert!(c.rate() >= 64_000);
+    }
+    #[test]
+    fn sustained_delay_backoff_is_less_frequent_and_less_severe() {
+        let mut c = controller();
+        let mut last_backoff = None;
+        let mut largest_reduction_ratio: f64 = 1.0;
+        for i in 1..=200 {
+            let now = i * 25_000;
+            let before = c.cwnd;
+            c.sent(100_000, now);
+            c.delivered(100_000, now);
+            c.rtt(10_000 + i * 1_000, now);
+            if c.stats.delay_backoffs > 0
+                && last_backoff.is_none_or(|(count, _)| count < c.stats.delay_backoffs)
+            {
+                if let Some((_, previous_at)) = last_backoff {
+                    assert!(now.saturating_sub(previous_at) >= DELAY_BACKOFF_INTERVAL_US);
+                }
+                largest_reduction_ratio = largest_reduction_ratio.min(c.cwnd / before);
+                last_backoff = Some((c.stats.delay_backoffs, now));
+            }
+        }
+        assert!(c.stats.delay_backoffs > 0);
+        assert!((largest_reduction_ratio - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.001);
     }
     #[test]
     fn probes_alone_do_not_grow_window() {

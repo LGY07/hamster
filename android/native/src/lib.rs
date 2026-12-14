@@ -74,7 +74,7 @@ fn get(id: i64) -> Option<Arc<Control>> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_create(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_create(
     _: EnvUnowned,
     _: JClass,
 ) -> jlong {
@@ -86,7 +86,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_create(
     id
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_stop(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_stop(
     _: EnvUnowned,
     _: JClass,
     id: jlong,
@@ -96,7 +96,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_stop(
     }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_keyframe(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_keyframe(
     _: EnvUnowned,
     _: JClass,
     id: jlong,
@@ -106,7 +106,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_keyframe(
     }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_input(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_input(
     mut env: EnvUnowned,
     _: JClass,
     id: jlong,
@@ -133,7 +133,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_input(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_run<'local>(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_run<'local>(
     mut env: EnvUnowned<'local>,
     _: JClass<'local>,
     id: jlong,
@@ -184,7 +184,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_run<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_microphone(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_microphone(
     mut env: EnvUnowned,
     _: JClass,
     id: jlong,

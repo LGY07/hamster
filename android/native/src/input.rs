@@ -30,7 +30,7 @@ fn captures() -> &'static Mutex<HashMap<i64, Arc<AtomicBool>>> {
     CAPTURES.get_or_init(Mutex::default)
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_captureStart(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_captureStart(
     mut env: EnvUnowned,
     _: JClass,
     session: jlong,
@@ -108,7 +108,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_captureStart(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_captureStop(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_captureStop(
     _: EnvUnowned,
     _: JClass,
     id: jlong,
@@ -118,7 +118,7 @@ pub extern "system" fn Java_dev_hamster_android_NativeBridge_captureStop(
     }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_hamster_android_NativeBridge_keyUsage(
+pub extern "system" fn Java_moe_rosmontis_hamster_NativeBridge_keyUsage(
     _: EnvUnowned,
     _: JClass,
     scan_code: jint,

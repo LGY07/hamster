@@ -32,13 +32,13 @@ val windows = host.startsWith("windows")
 val signingPath = providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull
 
 android {
-    namespace = "dev.hamster.android"
+    namespace = "moe.rosmontis.hamster"
     compileSdk {
         version = release(37) { minorApiLevel = 1 }
     }
     ndkVersion = ndkVersionUsed
     defaultConfig {
-        applicationId = "dev.hamster.android"
+        applicationId = "moe.rosmontis.hamster"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
