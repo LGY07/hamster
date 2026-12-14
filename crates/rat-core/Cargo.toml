@@ -1,0 +1,26 @@
+[package]
+name = "rat-core"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "Core protocol types and platform-independent abstractions for hamster streaming"
+keywords = ["streaming", "protocol", "no-std"]
+categories = ["network-programming", "no-std"]
+
+[features]
+default = []
+alloc = ["dep:bytes", "serde/alloc"]
+std = ["alloc", "dep:compio-buf", "serde/std", "bytes/std"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive"] }
+thiserror = { workspace = true }
+bytes = { workspace = true, optional = true }
+compio-buf = { version = "0.8.3", default-features = false, features = ["bytes"], optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true, features = ["alloc"] }

@@ -1,0 +1,32 @@
+[package]
+name = "hamster-android-native"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "Android JNI session, media and input adapter for hamster"
+keywords = ["android", "jni", "streaming"]
+categories = ["multimedia", "api-bindings"]
+
+[lib]
+name = "hamster_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hamster-input = { path = "../../crates/hamster-input" }
+rat-core = { path = "../../crates/rat-core", features = ["std"] }
+rat-session = { path = "../../crates/rat-session" }
+rat-backend = { path = "../../crates/rat-backend", features = ["async-net", "pcm", "opus", "emberwave"] }
+jni = "0.22.4"
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+futures-lite = "2"
+async-io = "2"
+event-listener = "5"
+zeroize = { workspace = true, features = ["alloc"] }
+
+socket2 = "0.6"

@@ -1,0 +1,54 @@
+[package]
+name = "hamster-wheel"
+version = "0.1.0"
+edition.workspace = true
+description = "Headless LAN remote desktop host daemon"
+license = "LGPL-3.0-only"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["remote-desktop", "streaming", "usb"]
+categories = ["multimedia", "network-programming"]
+
+[features]
+default = ["windows", "wayland", "pipewire-audio", "ffmpeg-static", "usbip-win2"]
+usbip-win2 = ["hamster-device/usbip-win2"]
+ffmpeg-static = ["ffmpeg-next/static"]
+windows = ["dep:windows-sys", "dep:wasapi", "dep:windows", "rat-backend/windows-gpu"]
+wayland = ["dep:ashpd", "dep:pipewire", "dep:async-io", "pipewire-audio"]
+pipewire-audio = ["dep:pipewire"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+rat-core = { path = "../rat-core", features = ["std"] }
+rat-session = { path = "../rat-session", features = ["tracing"] }
+rat-backend = { path = "../rat-backend", features = ["compio", "ffmpeg", "pcm", "opus", "emberwave", "tracing"] }
+hamster-device = { path = "../hamster-device" }
+serde = { workspace = true, features = ["std"] }
+ffmpeg-next = { workspace = true }
+toml = "1.2.3"
+compio = { version = "0.19.2", default-features = false, features = ["net", "time", "polling", "runtime"] }
+async-channel = "2"
+ctrlc = { version = "3", features = ["termination"] }
+futures-lite = "2"
+tracing = { workspace = true, features = ["std", "attributes"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = { workspace = true, features = ["alloc"] }
+sha2 = { workspace = true }
+getrandom = "0.4"
+mimalloc = "0.1"
+hostname = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", optional = true, features = ["Win32_Graphics_Gdi", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Foundation"] }
+wasapi = { version = "0.28", optional = true }
+windows-sys = { version = "0.101.0", default-features = false, optional = true, features = ["Win32_Devices_Display", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_System_Registry"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-io = { version = "2", optional = true }
+ashpd = { version = "0.14.3", optional = true, default-features = false, features = ["async-io", "screencast"] }
+pipewire = { version = "0.10.1", optional = true }

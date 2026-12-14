@@ -1,0 +1,180 @@
+name: CD
+
+on:
+  push:
+    branches: [ 'main' ]
+    tags: [ '**' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheel:
+    name: wheel / ${{ matrix.os }} / ${{ matrix.profile }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-2025, ubuntu-24.04 ]
+        profile: [ debug, release ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Commit version
+        id: version
+        run: ./.github/scripts/version.ps1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wheel-${{ matrix.os }}-${{ matrix.profile }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: MSYS
+          path-type: inherit
+          install: make diffutils pkgconf nasm
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build nasm pkg-config clang libclang-dev libva-dev libdrm-dev libpipewire-0.3-dev libudev-dev libopus-dev libvulkan-dev
+      - name: Cache FFmpeg SDK
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: .ci/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('.github/scripts/build-ffmpeg.sh') }}
+      - name: Build FFmpeg with AMF, oneVPL/QSV and NVENC
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        shell: bash
+        run: bash .github/scripts/build-ffmpeg.sh
+      - name: Build FFmpeg with AMF, oneVPL/QSV and NVENC (MSVC)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash .github/scripts/build-ffmpeg.sh
+      - name: Build and package wheel
+        env:
+          BUILD_PROFILE: ${{ matrix.profile }}
+          ARTIFACT_VERSION: ${{ steps.version.outputs.artifact_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prefix = Join-Path $PWD '.ci/ffmpeg'
+          $env:FFMPEG_DIR = $prefix
+          $env:PKG_CONFIG_PATH = "$prefix/lib/pkgconfig"
+          $env:PATH = "$prefix/bin$([IO.Path]::PathSeparator)$env:PATH"
+          $env:LD_LIBRARY_PATH = "$prefix/lib"
+          $features = if ($IsWindows) { 'windows,usbip-win2' } else { 'wayland' }
+          $profileArgs = if ($env:BUILD_PROFILE -eq 'release') { @('--release') } else { @() }
+          cargo build --locked -p hamster-wheel --no-default-features --features $features @profileArgs
+          if ($LASTEXITCODE -ne 0) { throw 'wheel build failed' }
+          $exe = if ($IsWindows) { 'hamster-wheel.exe' } else { 'hamster-wheel' }
+          $binary = "target/$env:BUILD_PROFILE/$exe"
+          & $binary --version
+          if ($LASTEXITCODE -ne 0) { throw 'wheel launch failed' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $binary dist/
+          Copy-Item crates/hamster-wheel/README.md dist/
+          Copy-Item "$prefix/buildconf.txt", "$prefix/encoders.txt" dist/
+          if ($IsWindows) {
+            Copy-Item "$prefix/bin/*.dll" dist/
+            # Ship the MSVC runtime needed by the MSVC-built native dependencies.
+            $runtimeDirs = @(Get-ChildItem "$env:VCToolsRedistDir/x64" -Directory -Filter 'Microsoft.VC*.CRT')
+            if ($runtimeDirs.Count -eq 0) { throw 'MSVC runtime not found' }
+            Copy-Item "$($runtimeDirs[0].FullName)/*.dll" dist/
+          } else {
+            New-Item -ItemType Directory -Force dist/lib | Out-Null
+            Copy-Item "$prefix/lib/*.so*" dist/lib/
+            Copy-Item .github/scripts/run-wheel.sh dist/run-wheel.sh
+            chmod +x dist/run-wheel.sh
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ steps.version.outputs.artifact_version }}-${{ runner.os }}-x64-${{ matrix.profile }}
+          path: dist/
+          if-no-files-found: error
+
+  android:
+    name: hamster-android / ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ Debug, Release ]
+    env:
+      ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/android/app/build/distribution.jks
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Commit version
+        id: version
+        shell: pwsh
+        run: ./.github/scripts/version.ps1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: microsoft
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK and NDK
+        run: sdkmanager 'platforms;android-37.1' 'build-tools;37.0.0' 'ndk;30.0.16248370'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> android/build/rust-target'
+          key: android-${{ matrix.variant }}
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Restore signing certificate
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then echo "::error::Missing GitHub Secret: $name"; exit 1; fi
+          done
+          mkdir -p "$(dirname "$ANDROID_KEYSTORE_PATH")"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+      - name: Build signed APK
+        working-directory: android
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: bash gradlew --no-daemon -PandroidAbis=arm64-v8a,armeabi-v7a,x86_64,x86 ":app:assemble$VARIANT" ":app:lint$VARIANT"
+      - name: Verify signature and prepare artifact
+        env:
+          VARIANT: ${{ matrix.variant }}
+          VERSION: ${{ steps.version.outputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          variant="${VARIANT,,}"
+          apk="android/app/build/outputs/apk/$variant/app-$variant.apk"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$apk"
+          mkdir -p dist
+          cp "$apk" "dist/hamster-android-$VERSION-$variant.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hamster-android-${{ steps.version.outputs.artifact_version }}-${{ matrix.variant }}
+          path: dist/*.apk
+          if-no-files-found: error
+      - name: Remove signing certificate
+        if: always()
+        run: rm -f -- "$ANDROID_KEYSTORE_PATH"

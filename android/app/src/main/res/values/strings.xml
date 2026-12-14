@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="keyboard_capture_label">Hamster 键盘捕获</string>
+    <string name="keyboard_capture_description">仅在 Hamster 串流输入开启时捕获物理键盘，发送到远程主机；按键行为遵循键盘映射配置。不读取屏幕内容。</string>
+</resources>

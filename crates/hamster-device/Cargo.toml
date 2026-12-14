@@ -1,0 +1,31 @@
+[package]
+name = "hamster-device"
+version = "0.1.0"
+edition.workspace = true
+description = "Controlled-side input and USB device application for hamster"
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["input", "usb", "remote-desktop"]
+categories = ["hardware-support", "os"]
+
+[features]
+default = []
+usbip-win2 = ["dep:ureq", "dep:serde_json", "dep:sha2", "dep:tempfile", "windows-sys/Win32_UI_Shell", "windows-sys/Win32_System_Threading", "windows-sys/Win32_System_Registry", "windows-sys/Win32_System_Services"]
+
+[build-dependencies]
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "socks-proxy"], optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+[dependencies]
+rat-core = { path = "../rat-core", features = ["std"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tempfile = { version = "3", optional = true }
+windows-sys = { version = "0.101.0", default-features = false, features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation", "Win32_UI_Input_Pointer", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = { version = "0.13.2", default-features = false }

@@ -1,0 +1,40 @@
+# Generate a ready-to-edit configuration with: wheel --generate-config [PATH]
+# Each generated configuration contains a fresh random key.
+# Validate it with: wheel --config PATH --check
+# External program names are resolved through PATH.
+# Logs go to stderr. Set RUST_LOG to control filtering (default: info).
+# Example: RUST_LOG=wheel=debug,rat_session=info
+
+[daemon]
+# Device name (1..63 bytes without control characters) and UDP listener address.
+name = {{NAME}}
+bind = "0.0.0.0:24800"
+# Timeout for accepting a controller handshake, in seconds (1..3600).
+accept_timeout_secs = 30
+# Delay before retrying after a disconnect or failure, in milliseconds (10..60000).
+retry_delay_ms = 1000
+
+# Capture conversion uses the linked FFmpeg libraries; no FFmpeg executable is needed.
+# Wayland uses xdg-desktop-portal ScreenCast and linked PipeWire libraries.
+# Select one monitor in the desktop authorization dialog; no capture executable is used.
+
+# Authentication uses [[token]] credentials. Each token grants its own permission ceiling.
+# The public protocol selector is derived from the key; no separate ID is needed.
+# The controller chooses encryption, media and a subset of that token's permissions.
+# HEVC/AV1/PyroWave and Opus/PCM S16LE are available. Permissions are limited by backend support.
+
+
+[[token]]
+# 256-bit secret key encoded as exactly 64 hexadecimal digits.
+# Keep this configuration private and out of version control.
+key = "{{KEY}}"
+
+[token.permissions]
+# Per-token permission ceiling; the controller may select a subset.
+keyboard = true
+mouse = true
+touchpad = true
+touchscreen = true
+usb = true
+microphone = true
+privacy = true
