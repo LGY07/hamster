@@ -27,7 +27,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         # checkout runs git init before fetch; match this repository's object format.
         env:
           GIT_DEFAULT_HASH: sha256
@@ -126,7 +126,7 @@ jobs:
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         # checkout runs git init before fetch; match this repository's object format.
         env:
           GIT_DEFAULT_HASH: sha256
@@ -176,7 +176,14 @@ jobs:
           set -euo pipefail
           variant="${VARIANT,,}"
           apk="android/app/build/outputs/apk/$variant/app-$variant.apk"
-          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$apk"
+          verification=$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$apk" 2>&1)
+          printf '%s\n' "$verification"
+          for scheme in 'v1 scheme (JAR signing)' 'v2 scheme (APK Signature Scheme v2)' 'v3 scheme (APK Signature Scheme v3)'; do
+            if ! grep -Fq "Verified using $scheme: true" <<<"$verification"; then
+              echo "::error::APK is not verified with $scheme"
+              exit 1
+            fi
+          done
           mkdir -p dist
           cp "$apk" "dist/hamster-android-$VERSION-$variant.apk"
       - uses: actions/upload-artifact@v4

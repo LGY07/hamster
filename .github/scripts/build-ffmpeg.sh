@@ -40,6 +40,20 @@ cd .ci/src/ffmpeg
 make -j4
 make install
 
+if [[ "${RUNNER_OS:-}" == Windows ]]; then
+    # FFmpeg's MSVC build creates import libraries beside each component, but
+    # its install target only copies the versioned DLLs. ffmpeg-sys-next links
+    # against these unversioned import-library names from the SDK lib folder.
+    for library in avcodec avformat avutil swscale; do
+        import_library="lib${library}/${library}.lib"
+        if [[ ! -f "$import_library" ]]; then
+            echo "Missing FFmpeg import library: $import_library" >&2
+            exit 1
+        fi
+        cp "$import_library" "$prefix/lib/${library}.lib"
+    done
+fi
+
 # Fail the job if any requested HEVC/AV1 encoder was silently omitted.
 ffmpeg -hide_banner -buildconf > "$prefix/buildconf.txt" 2>&1
 ffmpeg -hide_banner -encoders > "$prefix/encoders.txt" 2>&1

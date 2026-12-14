@@ -52,6 +52,9 @@ android {
                 storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").get()
                 keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").get()
                 keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").get()
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
         buildTypes {
