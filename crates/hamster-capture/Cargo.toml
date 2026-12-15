@@ -1,0 +1,39 @@
+[package]
+name = "hamster-capture"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Desktop video, system audio and local privacy capture integrations"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+
+[features]
+default = []
+windows = ["dep:windows-sys", "dep:windows", "dep:wasapi", "dep:rat-backend", "rat-backend/windows-gpu"]
+wayland = ["dep:ashpd", "dep:pipewire", "pipewire-audio", "dep:blocking"]
+pipewire-audio = ["dep:pipewire"]
+ffmpeg-static = ["ffmpeg-next/static"]
+
+[dependencies]
+rat-core = { path = "../rat-core", features = ["std"] }
+rat-backend = { path = "../rat-backend", default-features = false, optional = true }
+ffmpeg-next = { workspace = true }
+async-channel = { workspace = true }
+futures-lite = { workspace = true }
+tracing = { workspace = true, features = ["std", "attributes"] }
+async-io = { workspace = true }
+blocking = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", optional = true, features = ["Win32_Graphics_Gdi", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Foundation"] }
+wasapi = { version = "0.28", optional = true }
+windows-sys = { version = "0.101.0", default-features = false, optional = true, features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_System_RemoteDesktop", "Win32_System_Shutdown", "Win32_System_StationsAndDesktops", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.3", optional = true, default-features = false, features = ["async-io", "screencast"] }
+pipewire = { version = "0.10.1", optional = true }
+
+[dev-dependencies]
+rat-backend = { path = "../rat-backend", features = ["ffmpeg", "emberwave", "opus"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

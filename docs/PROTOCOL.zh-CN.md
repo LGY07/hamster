@@ -112,27 +112,30 @@ UDP payload 最多 1200 字节：
 AEAD nonce 为 `0:u32 BE || packet_sequence:u64 BE`；前 28 字节为 AAD。两个方向使用独立密钥，重传必须使用新包序号。序号耗尽前必须结束会话，不能回绕。每方向维护
 8192 包防重放窗口（固定 1 KiB 位图），认证失败不能更新窗口。
 
-Datagram 枚举在 Reliable、Ack、Media 后追加 `Feedback`（序号 3）：
-`received_frames:u64, received_bytes:u64, received_media_fragments:u64, received_media_fragment_bytes:u64, media_backlog_bytes:u64, feedback_time_ms:u64, expired_frames:u64, received_datagrams:u64, highest_received_sequence:Option<u64>`
-。字段是本端累计接收完成的媒体帧数/编码字节数、首次接收的有效媒体分片数及其编码字节数、当前媒体缓冲字节数（未完成重组帧及已完成但尚未消费的媒体）、重组超时帧数、已认证数据报数量及已认证包序号最高值。feedback_time_ms
-是本端 Transport 建立后经过的单调毫秒数，只用于计算相邻快照间隔，不跨端比较绝对值。反馈按固定 100 ms
-周期发送，即使计数未变化也发送，以便区分停流、静默链路和反馈陈旧。发送端按对端 feedback_time_ms
-差值与分片字节差估算接收速率，并按最高序号差和已收数据报数差估算窗口缺失数；这是近似值，受乱序和反馈窗口边界影响。对端通过
-`Stats.peer_*` 暴露累计计数与当前缓冲；`peer_missing_datagrams` 是最高序号范围内尚未观察到的序号差值，可能因乱序到达而减少，不是最终丢包计数；
-`peer_feedback_age_ms` 是本机测量的反馈年龄；`peer_feedback_round_trip_ms` 是最高已收包从本机发送到反馈到达的时间，包含对端最多约
-100 ms 的周期等待，属于 RTT 上界估计。`peer_window_lost_datagrams` 是相邻反馈间按序号跨度估算的新缺失数。Feedback
-不确认单帧或分片、不触发媒体重传；CDG 的交付、RTT 与丢包由独立 MediaAck 驱动，Feedback 仅供累计观测。旧 v1
-构建不认识该数据报；开发期两端须同步更新。
-
 Datagram 使用以下 postcard 枚举布局：
 
 ```text
-0 Reliable { id:u64, data:Vec<u8> }
-1 Ack(u64)
+0 Reliable { channel:ReliableChannel, id:u64, data:Vec<u8> }
+1 Ack { channel:ReliableChannel, id:u64 }
 2 Media { id:u64, index:u32, count:u32, total:u32, data:Vec<u8> }
+3 Feedback { received_frames:u64, received_bytes:u64, received_media_fragments:u64,
+             received_media_fragment_bytes:u64, media_backlog_bytes:u64, feedback_time_ms:u64,
+             expired_frames:u64, received_datagrams:u64, highest_received_sequence:Option<u64> }
+4 TimingProbe { sent_us:u64 }
+5 TimingReply { sent_us:u64, received_us:u64, replied_us:u64 }
+6 MediaAck { ranges:Vec<AckRange>, delay_us:u64 }
+7 ProtectedMedia { track:Track, frame:u64, index:u32, total:u32, group:u8,
+                   parity:bool, parity_shards:u8, data:Vec<u8> }
+8 MediaNack { track:Track, frame:u64, missing:Vec<u32>, remaining_ms:u64 }
+AckRange: first:u64, last:u64
+ReliableChannel: 0 Control, 1 Usb
 ```
 
-`Reliable.data` 恰含一个 Control 消息：
+`Reliable.data` 恰含一个 Control 消息。通道 0 承载握手、控制及输入；通道 1 只承载 Data(Message::Usb)，全部 USB 生命周期、请求、数据和完成消息均走通道 1。消息与通道不匹配时拒绝，不确认。
+
+开发期版本仍为 1；Reliable/Ack 增加 channel 字段，与旧构建不兼容，两端必须同步更新。
+
+Control 布局：
 
 | 编号 | Control      | 字段            | 合法阶段 / 方向        |
 |------|--------------|-----------------|------------------------|
@@ -220,7 +223,7 @@ ACK 仅确认消息接收，不表示鉴权成功、选择被接受或对端 Rea
 
 ## 阶段六：会话消息
 
-可靠控制中使用 `Data`：`04 || Message`；媒体使用 Datagram.Media 分片，重组结果为 MediaPacket，不嵌套 Data 或 Message 编号。
+可靠控制中使用 `Data`：`04 || Message`；媒体使用 ProtectedMedia 分片（旧 Media 分支仍可接收），重组结果为 MediaPacket，不嵌套 Data 或 Message 编号。
 
 | 序号 | Message                      | 方向                                  |
 |------|------------------------------|---------------------------------------|
@@ -239,7 +242,7 @@ MediaPacket: track:Track, timestamp_us:u64, keyframe:bool, data:Vec<u8>
 Track: 0 Video, 1 SystemAudio, 2 Microphone
 ```
 
-`black_screen` 表示本地画面隐私，具体实现由受控端决定，不协商显示器电源策略。Windows wheel 先启用排除于采集的黑屏遮罩，再尽力请求显示器休眠；关屏失败或显示器被输入唤醒时仍保留遮罩。`PrivacyApplied` 确认遮罩状态，不保证物理显示器已断电。取消隐私或清理会话时请求恢复显示。会话首次成功应用的隐私请求若开启黑屏，则该会话退出、断连或错误清理时先请求 Windows 锁屏，等待锁定确认（最多 2 秒）后再恢复显示并移除遮罩；后续切换隐私不改变该策略，仅静音不触发锁屏。锁屏失败或确认超时会记录错误，仍继续资源清理；强杀进程不保证锁屏或恢复。
+`black_screen` 表示本地画面隐私，具体实现由受控端决定，不协商显示器电源策略。`PrivacyApplied` 确认已应用的隐私状态，不保证物理显示器已断电；平台清理、锁屏与恢复策略不属于线格式。
 
 视频和系统音频由受控端发送，麦克风由主控端发送。输入、麦克风、隐私按协商权限检查。时间戳为媒体时钟的相对微秒。
 
@@ -263,24 +266,21 @@ USB 设备使用独立透传。
 UTF-8，禁止 NUL；String 按 postcard 的字节长度 varint 后接 UTF-8 字节编码。分片必须位于 Unicode
 标量边界。该限制属于单包预算，不是一次输入或粘贴的长度上限；发送方可缓存整次提交，按接收预算分批发送，队列满时继续驱动网络后重试，不能重复发送已经入队的片段。
 
-输入法组合候选保留在主控端，只发送确认后的文本；退格、前向删除、回车等控制按键使用 `Key` 并与文本片段保持顺序。文本事件不读写受控端剪贴板。Windows
-后端通过 Unicode SendInput 注入；Linux uinput 不提供通用 Unicode 文本提交，目前明确返回 Unsupported，不能将键盘权限等同
-Unicode 注入支持。
+输入法组合候选保留在主控端，只发送确认后的文本；退格、前向删除、回车等控制按键使用 `Key` 并与文本片段保持顺序。文本事件不读写受控端剪贴板，键盘权限不保证平台支持 Unicode 注入。
 
 `Text` 追加在枚举尾部，已有事件编号 0–7 不变，开发期协议版本仍为 1；旧构建不能解析编号 8，使用虚拟键盘文本功能时主控和受控端必须同步更新。ACK
 只证明协议接收，不证明文字已进入目标应用。
 
 ## 可靠控制
 
-每方向独立 reliable id，从 0 递增；32 条有界滑动窗口，ACK(id) 独立确认已接收的消息；接收端最多缓存 expected..expected+31，仍严格按 id 交付。应用背压时不确认无法缓存的消息。初始 RTO 80 ms；无重传 ACK 采样 RTT，SRTT/RTTVAR 按 1/8、1/4 平滑，RTO=clamp(SRTT+4×RTTVAR,40 ms,2 s)，重试按 2 倍退避（最多 16 倍）；首次发送后 5 秒未确认则会话失败。
+每方向的 Control 与 Usb 通道分别维护从 0 递增的 reliable id、32 条滑动窗口、expected 序号和重传 RTT 估计。Ack(channel,id) 只确认对应通道的消息；每通道接收端最多缓存 expected..expected+31，并严格按本通道 id 交付。通道间不保证交付顺序：USB 缺片不会形成输入/控制的顺序屏障，控制缺片也不阻塞 USB；USB 各设备仍共用一个有序 USB 通道。应用背压时不确认无法缓存的消息。初始 RTO 80 ms；无重传 ACK 采样 RTT，SRTT/RTTVAR 按 1/8、1/4 平滑，RTO=clamp(SRTT+4×RTTVAR,40 ms,2 s)，重试按 2 倍退避（最多 16 倍）；首次发送后 5 秒未确认则会话失败。
 
-接收窗口内消息时缓存并 ACK，连续前缀按序交付；较小 id 仅重发 ACK；超出窗口的 id 忽略。接收队列满时不确认新控制消息。ACK 只表示协议接收，不代表
+接收窗口内消息时缓存并 ACK，连续前缀按通道内顺序交付；较小 id 仅重发该通道 ACK；超出窗口的 id 忽略。两个通道共用最多 64 条可靠发送积压、64 项接收重排/事件额度及原有内存上限；USB 在发送和接收可靠积压中各最多占 28 项，保留非 USB 准入空间。接收队列满时不确认新消息。所有通道与媒体共用包序号、flight 字节窗口、CDG 与 pacer；通道独立不保证公共预算耗尽时仍能发送。任一可靠通道超时仍结束整个会话。ACK 只表示协议接收，不代表
 OS 操作完成。
 
 ## 媒体载荷与分片约束
 
-每片最多 1000 字节，`count=ceil(total/1000)`，index 从 0 开始，末片可更短。同一帧的 id/count/total 必须一致；每方向所有轨道共用
-media id。
+每片最多 1000 字节，index 从 0 开始，末片可更短。旧 Media 的 `count=ceil(total/1000)`，同一帧的 id/count/total 必须一致，所有轨道共用 media id；ProtectedMedia 使用每轨独立 frame 序号，见下文。
 
 ProtectedMedia 按轨排序，期限内可通过 MediaNack 选择性补发数据片。旧 Media 分支保留无重传行为。HEVC 使用 Annex B，AV1 使用 OBU；关键帧应携带解码所需参数。PCM 使用交错小端采样块，Opus
 使用单个编码包。PyroWave 使用 v1 原始帧：一个 8 字节 StartOfFrame 头及其声明的全部 block（各含块头），不含 PWV1 文件容器；每个
@@ -290,7 +290,8 @@ siting。所有帧为独立关键帧，keyframe=true；尺寸必须与协商结�
 | 项目          | 上限/行为                                      |
 |---------------|------------------------------------------------|
 | 序列化媒体帧  | 16 MiB；原始 data 上限减去 1024 字节元数据预算 |
-| 重组          | 150 ms，最多并行 8 帧                          |
+| ProtectedMedia 重组 | 视频按协商期限，音频取 min(协商期限,40 ms)；视频 64 帧、两条音频轨各 32 帧，共享 32 MiB 预留上限 |
+| 旧 Media 重组 | 按本地重组期限（默认 150 ms），最多并行 8 帧 |
 | 可靠控制 data | 最多 1000 字节                                 |
 | 心跳          | 每秒 Ping，10 秒无合法消息则超时               |
 
@@ -376,7 +377,8 @@ mDNS 服务为 `_ratstream._udp.local.`，地址和端口指向 UDP 会话入口
 Authenticate                   00
 Ready                          03
 Rejected                       05
-Datagram.Ack(300)               01 AC 02
+Datagram.Ack(Control,300)       01 00 AC 02
+Datagram.Ack(Usb,300)           01 01 AC 02
 InputEvent.MouseWheel(-1, 1)    04 01 02
 Control.Data(Input(ReleaseAll)) 04 01 07
 Selection(HEVC 2x2, 1fps, 64kbps; PCM 8000Hz mono; all permissions false):
@@ -394,141 +396,41 @@ REPLY，不创建新会话。一个对端的错误、超时或关闭不得终止
 
 会话之间不隐含共享媒体参数或输入状态。显示源是否共享及同时控制的业务规则不属于传输协议。
 
-# 会话协商
+## 双向传输选择
 
-主控端决定本次会话参数，受控端决定允许的能力上限。报文编号、字段顺序、编码和超时见本文件前文。
+TransportCapabilities 字段顺序：cdg:bool, rs:bool, max_data_shards:u8, max_parity_shards:u8。
+TransportConfig 字段顺序：downlink:DirectionConfig, uplink:DirectionConfig。下行为受控→主控的视频/系统音频，上行为主控→受控的麦克风。
+DirectionConfig 字段顺序：reassembly_timeout_ms:u64, congestion:CongestionAlgorithm, fec:FecConfig, cdg:CdgParameters。
+CongestionAlgorithm 编号：0 Off（固定速率 pacing）、1 Cdg。FecConfig 编号：0 Off、1 Rs { data_shards:u8, parity_shards:u8 }。
 
-wheel 的 TOML 仅配置 daemon 与 token，不接受 `[stream]`。串流策略由主控端通过 Selection 选择；wheel 的传输能力来自内置实现，不提供 TOML 覆盖入口。SDK 的宿主能力限制接口仍保留，供其他集成声明其实际支持范围。
+重组期限为 1–10000 ms，作用于方向接收端；音频实际期限取 min(协商期限,40 ms)。RS 为 4–32 数据片、1–8 校验片，并受能力上限约束。默认下行 CDG 开、上行 CDG 关，双向 FEC 关、重组期限 150 ms。主控只能选择双方支持的参数；无法接受时拒绝，Ready 确认原 Selection，禁止静默替换。
 
-## 阶段与职责
+CdgParameters 的字段按以下顺序编码（f64 为 IEEE 754 小端 8 字节）：
 
-| 阶段       | 发送方      | 消息及含义                                                                    |
-|------------|-------------|-------------------------------------------------------------------------------|
-| 随机数交换 | 主控 → 受控 | HELLO：Token 标识、安全模式和主控随机数                                       |
-| 随机数交换 | 受控 → 主控 | REPLY：回显 Token 标识、模式、主控随机数并提供受控随机数                      |
-| 身份认证   | 主控 → 受控 | Authenticate：以派生密钥加密的身份凭据证明                                    |
-| 完整能力   | 受控 → 主控 | Capabilities：该 Token 可用的全部编码、安全模式和授权权限；同时证明受控端身份 |
-| 会话选择   | 主控 → 受控 | Selection：精确媒体参数、安全模式和启用权限                                   |
-| 准备完成   | 双向        | Ready：接受该选择并已准备就绪                                                 |
+| 字段 | 类型 | 有效范围 |
+| --- | --- | --- |
+| initial_rtt_ms | u64 | 1–5000 |
+| initial_window_packets | u32 | 2–8192 |
+| delay_gradient_ms | u32 | 1–1000 |
+| delay_backoff_interval_ms | u64 | 1–60000 |
+| delay_probability_factor | f64 | 有限值，0.001–1000 |
+| delay_backoff_multiplier | f64 | 有限值，0.01 ≤ x < 1 |
+| loss_backoff_multiplier | f64 | 有限值，0.01 ≤ x < 1 |
+| rtt_smoothing_ms | u64 | 1–60000 |
+| bandwidth_probe | bool | false / true |
+| probe_queue_budget_ms | u32 | 1–20 |
+| probe_interval_ms | u64 | 200–60000 |
 
-受控端验证 Authenticate 成功后才发送能力。声明权限为 Token 权限上限、宿主策略与平台支持的交集，不披露其他 Token 的权限。受控端不发送
-Selected 或其他选择回执；Ready 不携带媒体参数，也不修改主控端选择。双方 Ready 无先后依赖，任一端须已发送并收到 Ready 才能进入会话。
+## 分片确认、恢复与采样
 
-## 选择约束
+ProtectedMedia 的 frame 从 0 起每轨递增。无 FEC 时 group=0、parity_shards=0；启用 RS 时 group 为数据片数，parity_shards 为校验片数，须符合协商参数。单数据片帧允许省略校验。数据片 index 为帧内数据片下标；校验片 index=组序号×parity_shards+组内校验序号。每组数据后发送校验，尾组立即补校验；校验片始终 1000 字节，尾数据片补零参与编码。
 
-主控端选择的视频编码、音频编码及安全模式必须属于能力列表，启用权限必须为声明权限的子集。权限包括键盘、鼠标、触控板、触屏、USB、麦克风和隐私。未授权权限为
-false。
+RS 使用 GF(256)、多项式 0x11d、系统化 Vandermonde 生成矩阵；尾组以实际数据片数构建系统码。组内任意最多 parity_shards 个数据/校验片丢失可恢复。全部分片须先认证，恢复不伪造原包 ACK。按轨顺序交付，迟到旧帧不复活；视频损失后等待关键帧恢复，完整关键帧可在至少 20 ms 乱序宽限后跳过损坏参考链。RequestKeyframe 最短间隔为 max(100 ms,2×探测 RTT)。
 
-视频尺寸、帧率、码率及音频采样率、声道由主控端精确指定，并满足协议范围。受控端只接受或拒绝，不重新选择编码、不降低参数、不裁剪权限。任一端无法准备该选择时发送
-Rejected 并结束握手。
+MediaAck 最多包含 32 个升序、不重叠闭区间，确认媒体及已接受的 Reliable 数据报包序号；背压拒收的消息不确认。delay_us 为最高已收数据序号的接收等待时间，上限 100000。新数据最短每 5 ms 批量确认，末次数据后 200 ms 内每 25 ms 重发快照。重复确认不重复记账。Ack(channel,id) 结束对应通道消息重试，MediaAck 释放对应包的网络预算，两者独立；均不证明应用或 OS 操作完成。
 
-## 身份与完整性
+MediaNack 只请求数据片的绝对索引，每请求 1–64 项，不请求校验片。每帧最多两轮；先等待 clamp(RTT/4,5 ms,20 ms) 供乱序/RS 恢复，且剩余期限须大于 RTT+5 ms。只请求已收数据片高水位之前的空洞，见到同轨后继帧后才请求前帧尾片。完全未见的帧没有尺寸元数据，不发送 NACK；补发使用新认证序号并受原帧期限限制。
 
-HELLO/REPLY 不证明身份。双方使用预共享的随机 32 字节 PSK、Token
-标识、两个随机数和模式派生会话标识及独立方向密钥。Authenticate、Capabilities、Selection、Ready、Rejected 都受
-ChaCha20-Poly1305 保护，包头参与认证，8192 包窗口防止重放。
+Feedback 为累计观测，约每 100 ms 发送，不确认分片或触发补发。帧数/字节数为完成接收累计值，分片数/字节数为首次接收有效片累计值；backlog 包括未完成重组及完成待消费媒体。feedback_time_ms 为本端传输建立后的单调毫秒数，仅用于相邻快照差值；highest_received_sequence 为已认证包高水位。缺失序号估计可能因乱序到达而减少，不等于最终丢包数。
 
-鉴权失败不能推进握手，可靠 ACK 不代表选择被接受。没有独立的受控端选择阶段，也没有明文降级。PSK 不提供前向保密。
-
-### CDG 与时钟采样（开发期 v1）
-
-Datagram 追加序号 4 `TimingProbe { sent_us:u64 }` 和序号 5
-`TimingReply { sent_us:u64, received_us:u64, replied_us:u64 }`，均经过原有认证与防重放。三个时间戳使用各自 Transport
-的单调微秒时钟；请求端记录本地抵达时刻 t4。RTT 为 `(t4-t1)-(t3-t2)`，peer-minus-local offset 为 `((t2-t1)+(t3-t4))/2`
-。未知请求、重复响应、不合理处理时间、超过五秒的响应不采纳。响应限频，最多保留八个待采样请求；不为采样重传。
-
-时钟采样两端均最多每 250 ms 请求一次，实际取决于 poll/tick 驱动；合计最多约 16 个请求/响应数据报每秒，每包 UDP payload 小于
-100 字节。CDG RTT 改由媒体 ACK 采样。原有累计反馈仍为 100 ms。TimingStats 提供实际采样发包数和 UDP 字节数。所有流量计入
-pacing 债务；可靠输入/USB/控制遵守共享 pacing/字节窗口，ACK、反馈和采样允许抢先以驱动恢复。
-
-Datagram 追加序号 6 `MediaAck { ranges:Vec<AckRange>, delay_us:u64 }`，AckRange 按 `first:u64,last:u64` 编码，最多 32
-个升序、不重叠的闭区间，使用原有数据报序号，确认媒体及已接受的可靠数据包。收到新数据后最短每 5 ms 批量反馈；最后数据收到后 200 ms 内每 25 ms
-重发快照，防止末尾 ACK 丢失锁窗。delay_us 是最大已收数据序号的接收等待时间，最多编码 100000；重复快照不产生重复 RTT 样本。ACK
-经过认证和防重放，不触发媒体重传。Stats 暴露在途字节、已确认/丢失分片及实际发送 ACK 包数和 UDP payload 字节。
-
-rat-session 的 enable_cdg 为显式选择。最多追踪 8192 个在途媒体/可靠数据包，发送前按实际数据报字节及网络开销预留；窗口不足时等待
-ACK，同时保持控制接收与 tick 驱动。发送额度额外包含 rate×5 ms 的批量 ACK 等待补偿，不提高 pacing 速率；pacing 最多追赶 100
-微秒的调度误差，空闲后不积攒无限发送额度。乱序缺口须落后最高确认序号超过 3 且包龄超过 max(9/8 smoothed RTT,20 ms) 才判丢；没有
-ACK 的包在 max(4 RTT,200 ms) 后释放。该时间门槛是 UDP 适配参数，可能误判超长乱序；MediaAck 本身不触发补发，补发由 MediaNack 请求。
-
-媒体 ACK 提供交付与扣除 ACK 等待的 RTT；以发送时间边界推进 RTT 轮次，轮次至少 max(RTT,25 ms)，启动轮次至少 8 个 RTT
-样本，后续轮次至少 2 个；RTT 按 100 ms 时间常数平滑，避免 ACK 频率改变滤波速度。应用受限综合窗口阻塞、pacing
-等待占比（25%）和实际供给速率（目标的 85%），Stats 使用相同判定。应用受限时不据此扩窗；初始窗口最多 10 MSS，按交付增长进入慢启动。HyStart
-实现延迟分支：轮次最小 RTT 相比历史基线升高超过 clamp(base RTT/8,4 ms,16 ms) 时退出；批量 ACK 会污染 ACK
-train，故未启用该分支。随后使用八轮 min/max 梯度、概率退让、加性增长、shadow window 和无效退让检测；每次延迟退让后至少观察 max
-(4 RTT,200 ms)，队列最小 RTT 下降超过 1 ms 表示有效，持续增长不计为无效；连续五次平坦观察允许最多 500 ms 的有限 shadow
-恢复，每轮最多补偿 1 MSS，真实丢包清除此状态；保留 1 ms 平均梯度噪声门槛和 200 ms 延迟退让间隔。恢复边界记录退让时已发送的媒体：该批旧包的后续丢失不重复降窗，其
-ACK 不长窗，新批次交付后退出恢复。针对无线调度噪声的延迟退让采用 2 ms 平均梯度门槛、500 ms 最小间隔和较低的概率系数（18），每次延迟退让仍将窗口乘以约 0.707；丢包退让仍减半。仍为 CDG UDP 适配，不等同 TCP CDG；复杂网络、公平性和长反馈延迟需受控验证。
-
-wheel 默认启用，用户视频码率作为上限，额外预留协议和音频预算，最低媒体目标降至 256 kbps（仍受最小分片窗口与 RTT
-限制，并非任意弱链路保证）。编码器按 5% 变化阈值、至少间隔 250 ms
-调整目标；不能动态调整的实现按编码字节预算限制下一次编码，只丢弃尚未编码的旧采集帧，保持已编码参考依赖顺序，待发送编码批次队列最多
-1 项以限制排队延迟。
-
-wheel 视频 timestamp_us 使用传输单调时钟，采样点为调用平台 capture 之前，因此包括 capture 调用耗时，并不代表桌面像素实际生成时刻。主控端使用最低
-RTT 的短期时钟偏移估算帧龄，附半 RTT 与 200 ppm 漂移 allowance；不是时钟硬件校准或确定的精度保证。时钟样本过期后不显示旧估计。JNI
-复用视频回调携带本地采集帧龄与误差估计，不增加逐帧网络数据。Android 每秒更新汇总，帧关联记录最多 128 项；MediaCodec
-使用有效渲染时间，厂商时间无效时标记 callback arrival；PyroWave 使用 GPU submission 或 Canvas post，均不能等同屏幕实际发光时间。
-
-
-## 开发期版本 1：统一传输协商与 RS 恢复（2026-12-14）
-
-版本保持 1，Release 前线格式仍允许调整；不是与旧 v1 构建兼容的迁移实现，双方须同步更新。
-Capabilities 末尾追加 TransportCapabilities：cdg:bool, rs:bool, max_data_shards:u8, max_parity_shards:u8。
-Selection 的 Offer 末尾追加 TransportConfig，顺序为 downlink:DirectionConfig, uplink:DirectionConfig。
-下行是 Host → Controller（视频/系统音频），上行是 Controller → Host（麦克风）。
-DirectionConfig 顺序：reassembly_timeout_ms:u64, congestion:CongestionAlgorithm, fec:FecConfig, cdg:CdgParameters。
-CongestionAlgorithm 编号 0 Off（固定码率 pacing）、1 Cdg。FecConfig 编号 0 Off、1 Rs { data_shards:u8, parity_shards:u8 }。
-RS 参数范围：4..32 数据片、1..8 校验片。默认两个方向均关闭 FEC；下行 CDG 开启，上行 CDG 关闭，重组期限均 150 ms。
-CdgParameters 字段顺序与 rat-core/src/transport.rs 一致：initial_rtt_ms:u64, initial_window_packets:u32,
-delay_gradient_ms:u32, delay_backoff_interval_ms:u64, delay_probability_factor:f64, delay_backoff_multiplier:f64,
-loss_backoff_multiplier:f64, rtt_smoothing_ms:u64, bandwidth_probe:bool, probe_queue_budget_ms:u32, probe_interval_ms:u64。
-参数范围在共享类型 validate 中约束。主控选择双方均支持的参数，主机验证能力范围，Ready 确认原 Selection；禁止静默替换。
-关闭 CDG 后仍保留固定码率 pacing。拥塞状态由各方向发送端实时计算，主控不设置实时窗口或 RTT。
-重组期限作用于该方向接收端。配置仅存在于本次会话，不修改主机 TOML。
-
-新媒体使用 Datagram 编号 7 ProtectedMedia，字段顺序：
-track:Track, frame:u64, index:u32, total:u32, group:u8, parity:bool, parity_shards:u8, data:bytes。
-frame 是每轨独立且从 0 起始的编码发送序号。数据片 1000 字节，末片按 total 裁短。
-group=0、parity_shards=0 表示无 FEC；否则 group 是每组数据片数，parity_shards 是每组校验片数。
-每组数据后发送所有校验片，尾组立即补校验；校验片始终 1000 字节，尾数据片编码时补零。
-数据片 index 为帧内数据片下标；校验片 index=组序号×parity_shards+组内校验序号。
-RS 使用 reed-solomon-erasure 6 的 galois_8 系统码（GF(256)，多项式 0x11d，系统化 Vandermonde 生成矩阵）。
-尾组以实际数据片数构建相同 RS 系统码。组内任意最多 parity_shards 个数据/校验丢失可恢复原始数据。
-算法配置通过协商确定，同时随媒体包携带解码元数据；双方配置不需要手动保持相同。
-所有分片先认证后参与重组；校验占共享媒体 flight/pacing，原始缺包仍计入拥塞控制，恢复不伪造 ACK。
-视频最多 64 帧、系统音频和麦克风各 32 帧独立重组额度，数据/位图/校验预留仍受共享 32 MiB 上限；额度是上限，交付仍受配置期限约束。每个编码组只计算一次所有校验并缓存。
-按轨序号顺序交付，缺帧等待协商期限，迟到旧帧不会重建。
-视频不可恢复损失后丢弃非关键帧并请求关键帧，限频为 max(100 ms,2×探测 RTT)。完整关键帧可在等待至少 20 ms 乱序宽限后跳过损坏参考链。
-
-JSON 配置例（JSON 的 enum 外部标签不等于 Postcard 布局）：
-~~~json
-{"downlink":{"congestion":"cdg","fec":{"rs":{"data_shards":8,"parity_shards":2}},"reassembly_timeout_ms":500},"uplink":{"congestion":"off","fec":"off"}}
-~~~
-
-### 期限内媒体补发（开发期 v1）
-
-追加 Datagram 编号 8 `MediaNack { track, frame:u64, missing:Vec<u32>, remaining_ms:u64 }`，缺片为绝对数据片索引，不请求校验片；每请求 1..64 索引。必须认证及通过防重放。每帧最多两轮，先等 clamp(RTT/4,5 ms,20 ms) 供乱序/RS 恢复；尾片未到时额外等一个宽限。仅当本地剩余期限 > RTT+5 ms 时请求，每维护轮最多一条。完全未见的整帧没有尺寸/分片元数据，暂不请求，按缺帧期限恢复。
-
-发送端缓存最近最多 64 帧和 32 MiB 编码明文，按协商期限淘汰；补发队列最多 128 项，去重并受请求剩余期限及原缓存期限双重限制。每 tick 最多四片，沿用同一 flight/CDG/pacer，使用新认证包序号；不伪造原片 ACK、不掩盖真实丢包。Stats.retransmissions 包含控制重试与媒体补发，不可单独当作 NACK 成功数。FEC 仍默认关闭、固定协商参数，尚无自适应冗余。CDG 反馈黑洞判断改为 max(4×SRTT,500 ms)，保留真实丢包减半策略。
-
-### 丢包观测与音频期限修正（2026-12-14）
-
-媒体ACK同时汇总确认及判丢字节，每 max(8 SRTT,1秒) 观察一次。至少8 MSS确认、丢字节占比≤3%、且周期最低RTT未超过基线 max(2×probe_queue_budget_ms,10ms) 时，将稀疏丢包保留为丢失统计但不再逐次减半。其余丢包仍按配置退让；超时flight丢失、反馈黑洞仍直接退让，延迟梯度控制保留。该启发式不能可靠区分所有随机损失和真实拥塞，也未完成公平性验证。
-
-MediaNack只请求已接收的数据片高水位之前的缺片；见到同轨后继帧才可请求上一帧尾片，避免把尚未发出的分片当丢失。音频重组等待取 min(协商期限,40ms)，视频期限不变；当前音频NACK仍按方向期限筛选，但迟到修复片不能复活已交付的帧。
-
-
-## 本地调度与期限实现（2026-12-14）
-
-线格式与 VERSION=1 不变。两方向分别执行共享调度：视频、系统音频、麦克风独立 FIFO；原始数据、RS 校验、补发共享 pacing/媒体 flight。关闭 CDG 的固定速率同样限制补发和可靠数据。视频组装使用协商期限；音频组装、NACK 可行性及发送缓存统一取 min(协商期限,40ms)。修复每轨最多64片，缓存视频32帧、两条音频轨各16帧，共享32MiB缓存上限。替代历史全局128片补发队列及每tick四片修复的实现说明。
-
-可靠窗口仍使用全局ID与有序交付，窗口内按控制/输入/USB分类选择发送，不代表独立可靠交付通道。ACK与恢复反馈允许抢先发送，字节计入pacing债务；可靠数据同时使用 MediaAck 包级 flight；Ack(id) 只结束消息重试，不额外释放 flight。握手尚未启用 CDG/固定速率时不登记 flight。详细数据路径、取消语义及验证边界见 [DATA-PATH.zh-CN.md](DATA-PATH.zh-CN.md)。
-
-### 2026-12-14：USB 与媒体统一拥塞预算
-
-仍使用 VERSION=1，MediaAck 布局不变，但确认范围增加已接受的 Reliable 包（含已交付消息的新序号重试）；因背压拒收的消息不确认。发送方按每个认证包的实际字节登记，共享媒体/可靠总窗口、pacer、CDG 交付/RTT/丢失反馈。消息 Ack(id) 与包级区间 ACK 独立：前者结束重试，后者只释放对应网络预算；重复区间不重复采样或记账。超时释放网络预算不等于消息交付，可靠重试仍有效。Stats 的 reliable_in_flight_bytes 为总在途的子集，新增 acknowledged_reliable_datagrams/lost_reliable_datagrams，原媒体计数保持媒体专用。两端需同步更新；没有增加协议协商项。
-
-### 内联批次存储（2026-12-14）
-
-ACK内部容器改为四区间内联、最多32区间的有界列表。Postcard仍编码长度及first/last字段序列，0/1/32项与原Vec字节一致；33项在解码时拒绝。Android输入临时四槽批次及编码MediaPackets单包内联仅改变本地存储，不改变消息、顺序或VERSION=1。
+TimingProbe/TimingReply 使用各端单调微秒时钟。请求端抵达时间为 t4，RTT=(t4-t1)-(t3-t2)，peer-minus-local offset=((t2-t1)+(t3-t4))/2。未知、重复、不合理处理时间或超过五秒的响应不采纳，不重传采样。每端最多每 250 ms 请求一次；时钟估计与提交时间均不等同物理显示延迟。

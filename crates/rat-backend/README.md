@@ -6,7 +6,7 @@ rat-core 契约的具体实现，不依赖 rat-session。
 - codec：pcm、opus、ffmpeg、emberwave-cpu、emberwave feature 选择具体编解码器。
 - io：compio、async-net、tokio feature 选择异步 UDP/Timer 实现。
 
-默认 std feature 不启用运行时或编解码器。UDP 适配器使用本地新类型包装运行时 socket，避免跨 crate 的孤儿实现；可通过 From<运行时Socket> 包装已有 socket，公开的元组字段 .0 可访问原 socket。包装不添加队列、锁或载荷拷贝。抽象及公共类型通过 rat-core 引用。
+默认 std feature 不启用运行时或编解码器。UDP 适配器使用本地新类型包装运行时 socket，可通过 From<运行时Socket> 包装已有 socket。AsyncNetUdpSocket 与 TokioUdpSocket 公开元组字段 .0，直接接收到调用者缓冲；CompioUdpSocket 通过 Deref 访问底层 socket，保留一个挂起接收 Future 和 64 KiB 缓冲，使超时取消后仍能接续接收，再复制有效载荷到调用者缓冲。Compio 适配器使用 Rc/RefCell，限于所属执行器线程，不提供 Send/Sync 或并发接收保证。抽象及公共类型通过 rat-core 引用。
 
 验证编解码器和 IO：
 

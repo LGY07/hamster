@@ -1,7 +1,6 @@
 //! Capture chooses one adapter at startup; hardware codecs prefer it.
 use crate::{Error, Result};
-use rat_backend::{codec::PyroWave, windows_gpu::WindowsGpu};
-use rat_core::config::PyroWaveAcceleration;
+use rat_backend::windows_gpu::WindowsGpu;
 use windows::Win32::Graphics::Dxgi::*;
 
 /// A desktop spanning adapters has no preferred capture GPU.
@@ -64,24 +63,14 @@ pub(super) fn validate_capture_gpu(gpu: &WindowsGpu) -> Result<()> {
     ))
 }
 
-pub(super) async fn pyro_backend(gpu: Option<&WindowsGpu>) -> Result<PyroWave> {
-    match gpu {
-        Some(gpu) => PyroWave::builder().hardware_gpu(gpu).build().await,
-        None => {
-            PyroWave::builder()
-                .acceleration(PyroWaveAcceleration::Auto)
-                .build()
-                .await
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rat_backend::codec::PyroWave;
     use rat_backend::codec::{
         FfmpegVideo, Hevc, RawVideoFrame, VideoCodecBackend, VideoDecoder, VideoEncoder,
     };
+    use rat_core::config::PyroWaveAcceleration;
     use rat_core::{
         config::{FfmpegAcceleration, VideoCodec},
         protocol::VideoFormat,

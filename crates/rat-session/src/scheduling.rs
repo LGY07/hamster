@@ -171,13 +171,17 @@ impl MediaQueue {
     }
 }
 
-/// Wire IDs and delivery order remain global; scheduling only selects eligible
-/// entries inside that ordered window. USB device barriers are never bypassed.
+/// Select a scheduling class. Control/input share an ordered channel; USB has
+/// its own ordered channel, preserving USB lifecycle and transfer barriers.
 pub(crate) fn reliable_class(data: &[u8]) -> usize {
-    use crate::protocol::{Message, WireMessage};
-    match crate::transport::decode::<WireMessage>(data) {
-        Ok(WireMessage::Data(Message::Input(_))) => 1,
-        Ok(WireMessage::Data(Message::Usb(_))) => 2,
+    // Read only envelope tags, never allocate/copy a USB payload while scanning
+    // bounded queues. Full message/permission validation remains at session delivery.
+    let Ok((4u32, rest)) = postcard::take_from_bytes::<u32>(data) else {
+        return 0;
+    };
+    match postcard::take_from_bytes::<u32>(rest) {
+        Ok((1, _)) => 1, // Message::Input
+        Ok((8, _)) => 2, // Message::Usb
         _ => 0,
     }
 }

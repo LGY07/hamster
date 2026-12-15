@@ -181,7 +181,7 @@ fn run(path: PathBuf, check: bool) -> Result<()> {
         println!("wheel configuration is valid");
         return Ok(());
     }
-    compio::runtime::Runtime::new()?.block_on(hamster_wheel::daemon::run(config))
+    hamster_wheel::runtime()?.block_on(hamster_wheel::daemon::run(config))
 }
 
 #[cfg(test)]

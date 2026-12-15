@@ -27,6 +27,8 @@
 
 # 使用
 
+> 目前暂未维护协议版本，每次commit都可能导致协议改变，更新需要两端同时更新，确保使用从同一个 Action/Release 下载的版本
+
 ## 受控端
 
 1. 下载 Release 或 Action 的 `wheel` 二进制(如果存在)
@@ -57,7 +59,9 @@ wheel driver install usbip
 wheel
 ```
 
-可注册服务自动启动：`wheel service install --config wheel.toml`，再运行 `wheel service start`。查询使用 `wheel service status`，停止/卸载使用 `wheel service stop` 和 `wheel service uninstall`。Linux 为 systemd 用户服务，Windows 为原生 SCM 服务（需管理员终端）；详细限制和日志位置见 [wheel 文档](crates/hamster-wheel/README.md)。
+可注册服务自动启动：`wheel service install --config wheel.toml`，再运行 `wheel service start`。查询使用
+`wheel service status`，停止/卸载使用 `wheel service stop` 和 `wheel service uninstall`。Linux 为 systemd 用户服务，Windows
+为原生 SCM 服务（需管理员终端）；详细限制和日志位置见 [wheel 文档](crates/hamster-wheel/README.md)。
 
 ## 主控端
 

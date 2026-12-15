@@ -93,61 +93,9 @@ fn sc(args: &[&OsStr]) -> Result<()> {
     }
 }
 
-pub(super) fn install(config: &Path) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let line = command_line(&[
-        exe.as_os_str(),
-        OsStr::new("service"),
-        OsStr::new("host"),
-        OsStr::new("--config"),
-        config.as_os_str(),
-    ]);
-    let binary = std::ffi::OsString::from_wide(&line[..line.len() - 1]);
-    sc(&[
-        OsStr::new("create"),
-        OsStr::new(NAME),
-        OsStr::new("binPath="),
-        &binary,
-        OsStr::new("start="),
-        OsStr::new("auto"),
-        OsStr::new("obj="),
-        OsStr::new("LocalSystem"),
-        OsStr::new("DisplayName="),
-        OsStr::new("Hamster Wheel"),
-    ])?;
-    println!("Installed {NAME}. Run service start to start it now.");
-    println!(
-        "Protect the executable, DLL directory and configuration against writes by untrusted users."
-    );
-    Ok(())
-}
-
-pub(super) fn manage(action: &str) -> Result<()> {
-    if matches!(action, "start" | "stop" | "status") {
-        query_state()?;
-    }
-    match action {
-        "status" => {
-            let status = Command::new("sc.exe").args(["query", NAME]).status()?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(Error::Backend(format!("service query failed: {status}")))
-            }
-        }
-        "uninstall" => {
-            let state = query_state()?;
-            if state != SERVICE_STOPPED {
-                return Err(Error::Backend(
-                    "stop the service before uninstalling".into(),
-                ));
-            }
-            sc(&[OsStr::new("delete"), OsStr::new(NAME)])
-        }
-        "start" | "stop" => sc(&[OsStr::new(action), OsStr::new(NAME)]),
-        _ => Err(Error::Config("unknown service action".into())),
-    }
-}
+#[path = "windows/installation.rs"]
+mod installation;
+pub(super) use installation::{install, manage};
 
 fn query_state() -> Result<u32> {
     // SCM handles require CloseServiceHandle, not CloseHandle.
@@ -332,7 +280,7 @@ struct DesktopProcess {
 
 impl DesktopProcess {
     fn start(session: u32, config: &Path) -> Result<Self> {
-        if !crate::backend::windows::desktop::local_system()? {
+        if !hamster_capture::windows::desktop::local_system()? {
             return Err(Error::Unsupported(
                 "SCM broker must run as LocalSystem to start a secure desktop daemon".into(),
             ));
@@ -584,7 +532,7 @@ pub(super) fn agent(config: &Path, event_name: &str) -> Result<()> {
             tx.close();
         })?;
     let config_value = Config::load(config)?;
-    compio::runtime::Runtime::new()?.block_on(crate::daemon::run_with_shutdown(config_value, rx))
+    crate::runtime()?.block_on(crate::daemon::run_with_shutdown(config_value, rx))
 }
 
 use std::os::windows::ffi::OsStringExt;

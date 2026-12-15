@@ -1132,6 +1132,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hamster-capture"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "async-channel",
+ "async-io",
+ "blocking",
+ "ffmpeg-next",
+ "futures-lite",
+ "pipewire",
+ "rat-backend",
+ "rat-core",
+ "tracing",
+ "tracing-subscriber",
+ "wasapi",
+ "windows 0.101.0",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "hamster-device"
 version = "0.1.0"
 dependencies = [
@@ -1166,19 +1186,17 @@ dependencies = [
 name = "hamster-wheel"
 version = "0.1.0"
 dependencies = [
- "ashpd",
  "async-channel",
- "async-io",
+ "blocking",
  "clap",
  "compio",
  "ctrlc",
- "ffmpeg-next",
  "futures-lite",
  "getrandom 0.4.4",
+ "hamster-capture",
  "hamster-device",
  "hostname",
  "mimalloc",
- "pipewire",
  "rat-backend",
  "rat-core",
  "rat-session",
@@ -1188,8 +1206,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "wasapi",
- "windows 0.101.0",
  "windows-sys 0.101.0",
  "zeroize",
 ]
@@ -2232,6 +2248,7 @@ name = "rat-session"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
+ "blocking",
  "bytes",
  "compio",
  "futures-lite",

@@ -149,7 +149,10 @@ async fn check_udp_session<S: Security, U: UdpSocket>(host_security: S, security
         session.close("finished").await.unwrap();
     };
     let controller = async move {
-        let mut session = builder(security).connect::<U>(peer).await.unwrap();
+        let mut session = builder(security)
+            .connect_host::<U>(&format!("localhost:{}", peer.port()))
+            .await
+            .unwrap();
         assert!(session.codecs().video_encoder().is_err());
         assert_eq!(session.negotiated().video.codec, VideoCodec::Hevc);
         session

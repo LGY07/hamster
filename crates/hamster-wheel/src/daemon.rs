@@ -1,6 +1,6 @@
 use crate::{
     Error, Result,
-    backend::{self, PlatformBackend, VideoCapture},
+    backend::{self, AudioCapture, PlatformBackend, VideoCapture},
     config::Config,
 };
 use async_channel::{Receiver, Sender};
@@ -43,8 +43,8 @@ pub async fn run_with_shutdown(config: Config, stop: Receiver<()>) -> Result<()>
     match kind {
         #[cfg(all(target_os = "windows", feature = "windows"))]
         backend::BackendKind::Windows => {
-            if backend::windows::desktop::local_system()? {
-                let session = backend::windows::desktop::session_id()?;
+            if hamster_capture::windows::desktop::local_system()? {
+                let session = hamster_capture::windows::desktop::session_id()?;
                 if session == 0 {
                     return Err(Error::Unsupported("screen capture cannot run in Session 0; use wheel service start to launch the background daemon in the console session".into()));
                 }
@@ -64,6 +64,7 @@ pub async fn run_with_shutdown(config: Config, stop: Receiver<()>) -> Result<()>
                     "USB forwarding unavailable: enable the usbip-win2 build feature and install the driver/client with hamster-wheel driver install usbip, then restart wheel"
                 );
             }
+            hamster_capture::windows::desktop::log_context();
             let gpu = backend::windows::select_capture_gpu()?;
             serve(
                 config,
@@ -162,11 +163,11 @@ async fn accept<B: PlatformBackend + 'static>(
     tracing::info!(address = %listener.local_addr()?, "listening");
     let address = listener.local_addr()?;
     let name = config.daemon.name.clone();
-    let _publication = match compio::runtime::spawn_blocking(move || {
-        crate::discovery::publish::<Psk>(&name, address)
-    })
-    .await
-    {
+    let publication = crate::worker_task(move || crate::discovery::publish::<Psk>(&name, address))
+        .await
+        .map_err(|_| Error::Backend("mDNS worker failed".into()))
+        .and_then(|result| result);
+    let _publication = match publication {
         Ok(publication) => Some(publication),
         Err(error) => {
             tracing::warn!(%error, "mDNS publication failed; UDP listener remains available");
@@ -246,7 +247,11 @@ impl Drop for InputQueue {
 }
 fn spawn_inputs<B: DeviceBackend + rat_core::backend::HostBackend + 'static>(
     backend: B,
-) -> (InputQueue, Receiver<Error>, compio::runtime::JoinHandle<()>) {
+) -> (
+    InputQueue,
+    Receiver<Error>,
+    blocking::Task<std::thread::Result<()>>,
+) {
     let (tx, input_rx) = async_channel::bounded::<DeviceWork>(64);
     let (usb_tx, usb_rx) = async_channel::bounded::<UsbMessage>(64);
     let (failed_tx, failed_rx) = async_channel::bounded(1);
@@ -254,15 +259,25 @@ fn spawn_inputs<B: DeviceBackend + rat_core::backend::HostBackend + 'static>(
     let worker_stop = stopped.clone();
     let worker = Arc::new(std::sync::OnceLock::new());
     let worker_handle = worker.clone();
-    let input_task = compio::runtime::spawn_blocking(move || {
+    let input_task = crate::worker_task(move || {
         let _ = worker_handle.set(std::thread::current());
         let mut inputs = Inputs(DeviceRuntime::new(backend));
+        let mut last_input_warning = Instant::now() - Duration::from_secs(2);
         loop {
             if worker_stop.load(Ordering::Acquire) {
                 break;
             }
             match input_rx.try_recv() {
                 Ok(work) => {
+                    let operation = match &work {
+                        DeviceWork::Input {
+                            event: InputEvent::ReleaseAll,
+                            ..
+                        } => "release-input",
+                        DeviceWork::Input { .. } => "inject-input",
+                        DeviceWork::Usb(_) => "usb",
+                        DeviceWork::Privacy(..) => "privacy",
+                    };
                     let result = match work {
                         DeviceWork::Input {
                             timestamp_us,
@@ -280,8 +295,12 @@ fn spawn_inputs<B: DeviceBackend + rat_core::backend::HostBackend + 'static>(
                     };
                     if let Err(error) = result {
                         if matches!(error, Error::Unsupported(_)) {
-                            tracing::debug!(%error, "input unavailable");
+                            if last_input_warning.elapsed() >= Duration::from_secs(2) {
+                                tracing::warn!(operation, %error, "input operation unavailable; keeping media session alive");
+                                last_input_warning = Instant::now();
+                            }
                         } else {
+                            tracing::error!(operation, %error, "device operation failed; ending session");
                             let _ = failed_tx.send_blocking(error);
                             break;
                         }
@@ -331,7 +350,7 @@ async fn drive<
     backend: B,
     stop: Receiver<()>,
     session_start: Instant,
-    audio_capture: backend::audio::Capture,
+    mut audio_capture: B::Audio,
     mut capture: B::Capture,
 ) -> Result<()> {
     let format = session.negotiated().video.clone();
@@ -347,12 +366,8 @@ async fn drive<
     let (audio_tx, audio_rx) = async_channel::bounded(1);
     let audio = async move {
         loop {
-            let chunk = audio_capture
-                .receiver
-                .recv()
-                .await
-                .map_err(|_| Error::Backend("system audio worker stopped".into()))??;
-            let (returned, packets) = compio::runtime::spawn_blocking(move || {
+            let chunk = audio_capture.next_chunk().await?;
+            let (returned, packets) = crate::worker_task(move || {
                 let packets = audio_encoder.encode(chunk.timestamp_us, &chunk.samples);
                 (audio_encoder, packets)
             })
@@ -418,7 +433,7 @@ async fn drive<
             raw_wait_total += captured_at.elapsed();
             let encode_started = Instant::now();
             let requested = media_keyframe.clone();
-            let (returned, packets) = compio::runtime::spawn_blocking(move || {
+            let (returned, packets) = crate::worker_task(move || {
                 let packets = (|| {
                     if update_bitrate {
                         codecs.video_encoder()?.set_bitrate(target_kbps)?;
@@ -695,6 +710,7 @@ mod tests {
         started: Option<Sender<()>>,
         unblock: sync_mpsc::Receiver<()>,
         privacy: PrivacyState,
+        deny_input: bool,
     }
     impl HostBackend for FakeInput {
         fn privacy_state(&mut self) -> Result<PrivacyState> {
@@ -727,16 +743,68 @@ mod tests {
                 let _ = started.send_blocking(());
                 self.unblock.recv().unwrap();
             }
+            if self.deny_input {
+                return Err(Error::Unsupported("SendInput denied".into()));
+            }
             Ok(())
         }
         fn release_input(&mut self) -> Result<()> {
             self.released.store(true, Ordering::Release);
+            if self.deny_input {
+                return Err(Error::Unsupported("synthetic touch denied".into()));
+            }
             Ok(())
         }
     }
     #[test]
+    fn sidebar_release_capability_failure_keeps_input_and_privacy_worker_running() {
+        crate::runtime().unwrap().block_on(async {
+            let (_, unblock) = sync_mpsc::channel();
+            let released = Arc::new(AtomicBool::new(false));
+            let backend = FakeInput {
+                events: Arc::new(Mutex::new(Vec::new())),
+                released: released.clone(),
+                started: None,
+                unblock,
+                privacy: PrivacyState::default(),
+                deny_input: true,
+            };
+            let (queue, errors, task) = spawn_inputs(backend);
+            queue
+                .try_send(DeviceWork::Input {
+                    timestamp_us: 0,
+                    event: InputEvent::ReleaseAll,
+                })
+                .unwrap();
+            queue
+                .try_send(DeviceWork::Input {
+                    timestamp_us: 1,
+                    event: InputEvent::MouseMove { dx: 1, dy: 0 },
+                })
+                .unwrap();
+            let (reply, applied) = async_channel::bounded(1);
+            queue
+                .try_send(DeviceWork::Privacy(PrivacyState::default(), reply))
+                .unwrap();
+            let result = futures_lite::future::race(
+                async { applied.recv().await.unwrap().unwrap() },
+                async {
+                    compio::time::sleep(Duration::from_secs(2)).await;
+                    panic!("input worker did not survive ReleaseAll")
+                },
+            )
+            .await;
+            assert_eq!(result, PrivacyState::default());
+            assert!(released.load(Ordering::Acquire));
+            assert!(errors.try_recv().is_err());
+            drop(queue);
+            task.await.unwrap();
+        });
+    }
+
+    #[test]
     fn cancellation_discards_queued_input_and_releases_held_keys() {
-        compio::runtime::Runtime::new().unwrap().block_on(async {
+        crate::runtime().unwrap().block_on(async {
             let events = Arc::new(Mutex::new(Vec::new()));
             let released = Arc::new(AtomicBool::new(false));
             let (started_tx, started_rx) = async_channel::bounded(1);
@@ -746,6 +814,7 @@ mod tests {
                 released: released.clone(),
                 started: Some(started_tx),
                 unblock: unblock_rx,
+                deny_input: false,
                 privacy: PrivacyState {
                     black_screen: false,
                     mute_local_audio: false,
@@ -782,7 +851,7 @@ mod tests {
 
     #[test]
     fn privacy_worker_reports_applied_state_and_releases_on_disconnect() {
-        compio::runtime::Runtime::new().unwrap().block_on(async {
+        crate::runtime().unwrap().block_on(async {
             let (_, unblock) = sync_mpsc::channel();
             let released = Arc::new(AtomicBool::new(false));
             let backend = FakeInput {
@@ -790,6 +859,7 @@ mod tests {
                 released: released.clone(),
                 started: None,
                 unblock,
+                deny_input: false,
                 privacy: PrivacyState {
                     black_screen: false,
                     mute_local_audio: false,

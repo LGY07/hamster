@@ -1,6 +1,7 @@
 //! Wayland desktop capture; input injection is implemented in hamster-device.
-use super::{PlatformBackend, VideoCapture};
+use super::PlatformBackend;
 use crate::{Error, Result};
+use hamster_capture::{PrivacyControl, UnsupportedPrivacy, wayland::WaylandCapture};
 use hamster_device::{DeviceBackend, TimedInput, wayland::WaylandDevice};
 use rat_core::backend::HostBackend;
 use rat_core::protocol::*;
@@ -18,37 +19,22 @@ impl WaylandBackend {
         })
     }
 }
-pub struct WaylandCapture(Option<super::portal::Capture>);
-impl VideoCapture for WaylandCapture {
-    async fn prepare(&mut self) -> Result<()> {
-        self.0 = Some(super::portal::Capture::start().await?);
-        Ok(())
-    }
-    async fn capture(&mut self, format: &VideoFormat) -> Result<Vec<u8>> {
-        if self.0.is_none() {
-            self.0 = Some(super::portal::Capture::start().await?);
-        }
-        self.0
-            .as_mut()
-            .expect("initialized portal capture")
-            .pixels(format)
-            .await
-    }
-}
 impl PlatformBackend for WaylandBackend {
     type Capture = WaylandCapture;
+    type Audio = hamster_capture::audio::Capture;
+    async fn audio_source(format: AudioFormat, epoch: std::time::Instant) -> Result<Self::Audio> {
+        hamster_capture::audio::start(format, epoch).await
+    }
     fn capture_source(&self) -> Self::Capture {
-        WaylandCapture(None)
+        WaylandCapture::default()
     }
 }
 impl HostBackend for WaylandBackend {
     fn privacy_state(&mut self) -> Result<PrivacyState> {
-        Err(Error::Unsupported(
-            "privacy state inspection is unavailable".into(),
-        ))
+        UnsupportedPrivacy.privacy_state()
     }
-    fn set_privacy(&mut self, _: PrivacyState) -> Result<()> {
-        Err(Error::Unsupported("privacy control is unavailable".into()))
+    fn set_privacy(&mut self, state: PrivacyState) -> Result<()> {
+        UnsupportedPrivacy.set_privacy(state).map(|_| ())
     }
     fn play_microphone(&mut self, f: &AudioFormat, p: &MediaPacket) -> Result<()> {
         super::no_microphone(f, p)

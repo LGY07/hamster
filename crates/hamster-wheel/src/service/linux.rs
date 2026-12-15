@@ -66,20 +66,74 @@ fn systemctl(args: &[&str]) -> Result<()> {
     }
 }
 
-pub(super) fn install(config: &Path) -> Result<()> {
-    let path = unit_path()?;
-    let text = unit(&std::env::current_exe()?, config)?;
-    fs::create_dir_all(path.parent().unwrap())?;
+fn reconcile_unit(path: &Path, text: &str, active: bool) -> Result<bool> {
+    let existing = match fs::read_to_string(path) {
+        Ok(value) => Some(value),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if existing.as_deref() == Some(text) {
+        return Ok(false);
+    }
+    if active {
+        return Err(Error::Backend(
+            "stop the service before reinstalling with a new executable or configuration path"
+                .into(),
+        ));
+    }
+    let temporary = path.with_extension(format!("service.tmp-{}", std::process::id()));
     use std::io::Write;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)?;
-    file.write_all(text.as_bytes())?;
+        .open(&temporary)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result?;
+    Ok(true)
+}
+
+fn installation_active_state(properties: &str, success: bool) -> Result<bool> {
+    let property = |name: &str| properties.lines().find_map(|line| line.strip_prefix(name));
+    // systemctl may return nonzero for an absent unit; it is a valid first installation.
+    if property("LoadState=") == Some("not-found") && property("ActiveState=") == Some("inactive") {
+        return Ok(false);
+    }
+    if !success {
+        return Err(Error::Backend(
+            "could not query systemd service state".into(),
+        ));
+    }
+    match property("ActiveState=") {
+        Some("inactive" | "failed") => Ok(false),
+        Some(
+            "active" | "activating" | "deactivating" | "reloading" | "refreshing" | "maintenance",
+        ) => Ok(true),
+        _ => Err(Error::Backend("unrecognized systemd service state".into())),
+    }
+}
+
+pub(super) fn install(config: &Path) -> Result<()> {
+    let path = unit_path()?;
+    let text = unit(&std::env::current_exe()?, config)?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let output = Command::new("systemctl")
+        .args(["--user", "show", UNIT, "--property=LoadState,ActiveState"])
+        .output()?;
+    let state = String::from_utf8_lossy(&output.stdout);
+    let active = installation_active_state(&state, output.status.success())?;
+    reconcile_unit(&path, &text, active)?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", UNIT])?;
     println!(
-        "Installed {}. Run service start in your graphical session.",
+        "Installed/reconciled {}. Running state unchanged; run service start if stopped.",
         path.display()
     );
     Ok(())
@@ -146,6 +200,28 @@ pub(super) fn manage(action: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absent_unit_allows_first_install_without_hiding_query_errors() {
+        assert!(
+            !installation_active_state("LoadState=not-found\nActiveState=inactive\n", false)
+                .unwrap()
+        );
+        assert!(installation_active_state("", false).is_err());
+        assert!(installation_active_state("LoadState=loaded\nActiveState=active\n", true).unwrap());
+        assert!(installation_active_state("LoadState=loaded\n", true).is_err());
+    }
+    #[test]
+    fn repeated_install_preserves_running_unit_and_stopped_install_updates_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UNIT);
+        assert!(reconcile_unit(&path, "old", false).unwrap());
+        assert!(!reconcile_unit(&path, "old", true).unwrap());
+        assert!(reconcile_unit(&path, "new", true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        assert!(reconcile_unit(&path, "new", false).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert!(!reconcile_unit(&path, "new", false).unwrap());
+    }
     #[test]
     fn missing_unit_reports_install_command_without_masking_other_load_states() {
         let error = check_load_state("not-found").unwrap_err().to_string();

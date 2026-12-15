@@ -500,7 +500,7 @@ private fun InstanceEditor(instance: SavedInstance?, state: AppState, model: Ham
             if (instance == null) Text("创建实例", style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("实例名称") }, singleLine = true)
             OutlinedTextField(settings.endpoint, { settings = settings.copy(endpoint = it) }, Modifier.fillMaxWidth(),
-                label = { Text("主机地址") }, placeholder = { Text("192.168.1.100:24800") }, singleLine = true,
+                label = { Text("主机地址") }, placeholder = { Text("主机名或 IP:24800") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
             TextButton(onClick = model::scan, enabled = !state.scanning) {
                 if (state.scanning) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -576,6 +576,13 @@ private fun InstanceEditor(instance: SavedInstance?, state: AppState, model: Ham
 
 @Composable
 private fun ProfileControls(settings: ConnectionSettings, onChange: (ConnectionSettings) -> Unit, model: HamsterViewModel) {
+    val view = LocalView.current
+    val displayMode = view.display?.mode
+    val screenWidth = displayMode?.physicalWidth ?: view.resources.displayMetrics.widthPixels
+    val screenHeight = displayMode?.physicalHeight ?: view.resources.displayMetrics.heightPixels
+    // Streaming uses landscape; retain the full display size even in split screen.
+    val deviceWidth = maxOf(screenWidth, screenHeight).let { it - it % 2 }
+    val deviceHeight = minOf(screenWidth, screenHeight).let { it - it % 2 }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         StreamOption("强制使用预设", settings.strictPreset) { onChange(settings.copy(strictPreset = it)) }
         Text("不允许回退，不符合预设时连接失败。", style = MaterialTheme.typography.bodySmall,
@@ -609,6 +616,10 @@ private fun ProfileControls(settings: ConnectionSettings, onChange: (ConnectionS
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text("分辨率", style = MaterialTheme.typography.labelLarge)
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(settings.width == deviceWidth && settings.height == deviceHeight,
+                { onChange(settings.copy(width = deviceWidth, height = deviceHeight)) },
+                { Text("当前设备尺寸 $deviceWidth × $deviceHeight") },
+                enabled = deviceWidth in 2..8192 && deviceHeight in 2..8192)
             listOf(1280 to 720, 1920 to 1080, 2560 to 1440, 3840 to 2160, 7680 to 4320).forEach { (width, height) ->
                 FilterChip(settings.width == width && settings.height == height,
                     { onChange(settings.copy(width = width, height = height)) }, { Text("${height}p") })

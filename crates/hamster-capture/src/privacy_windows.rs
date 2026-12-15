@@ -401,6 +401,15 @@ fn run(rx: mpsc::Receiver<Request>, ready: &mpsc::SyncSender<Result<()>>) -> Res
     Ok(())
 }
 
+impl crate::PrivacyControl for Privacy {
+    fn privacy_state(&self) -> Result<PrivacyState> {
+        self.state()
+    }
+    fn set_privacy(&self, state: PrivacyState) -> Result<PrivacyState> {
+        self.apply(state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,7 +419,7 @@ mod tests {
     #[ignore = "plays a short test tone while the local endpoint is muted"]
     fn real_endpoint_mute_keeps_loopback_signal() {
         use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
-        compio::runtime::Runtime::new().unwrap().block_on(async {
+        futures_lite::future::block_on(async {
             wasapi::initialize_mta().ok().unwrap();
             let _com = Com;
             let _dpi = super::super::windows::DpiContext::physical_pixels().unwrap();
@@ -467,7 +476,7 @@ mod tests {
                             .write_to_device_from_deque(frames, &mut bytes, None)
                             .unwrap();
                     }
-                    compio::time::sleep(Duration::from_millis(10)).await;
+                    async_io::Timer::after(Duration::from_millis(10)).await;
                     while let Ok(chunk) = capture.receiver.try_recv() {
                         let chunk = chunk.unwrap();
                         if chunk
@@ -563,7 +572,7 @@ mod tests {
         let before = pixel();
         assert_eq!(before, 0x00ff_ffff);
         // Exercise the actual streaming path as well as the historical GDI pixel probe.
-        use crate::backend::VideoCapture;
+        use crate::VideoCapture;
         let mut capture = super::super::windows::WindowsCapture::default();
         let format = rat_core::protocol::VideoFormat {
             codec: rat_core::config::VideoCodec::Hevc,

@@ -1,11 +1,9 @@
-//! Add a backend by implementing PlatformBackend and VideoCapture, then wiring selection here.
-//! Platform integrations belong here; protocol and codec implementations stay in rat-core/rat-session/rat-backend.
+//! Host adapter composition: capture lives in hamster-capture, input/USB in hamster-device.
 use crate::{Error, Result};
 use rat_core::backend::HostBackend;
 use rat_core::protocol::AudioFormat;
 use rat_core::protocol::InputEvent;
 use rat_core::protocol::MediaPacket;
-use rat_core::protocol::VideoFormat;
 #[cfg(test)]
 use std::{
     io::{Read, Write},
@@ -17,27 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub mod audio;
-#[cfg(any(all(target_os = "linux", feature = "wayland"), test))]
-mod native;
-#[cfg(all(target_os = "linux", feature = "wayland"))]
-mod portal;
-#[cfg(all(target_os = "windows", feature = "windows"))]
-mod privacy_windows;
+pub use hamster_capture::{AudioCapture, VideoCapture};
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod wayland;
 #[cfg(all(target_os = "windows", feature = "windows"))]
 pub mod windows;
 
-#[allow(async_fn_in_trait)]
-pub trait VideoCapture {
-    /// Local source authorization runs before listening, outside the handshake deadline.
-    async fn prepare(&mut self) -> Result<()> {
-        Ok(())
-    }
-    /// Return tightly packed RGB24 at the negotiated dimensions.
-    async fn capture(&mut self, format: &VideoFormat) -> Result<Vec<u8>>;
-}
 #[allow(async_fn_in_trait)]
 pub trait PlatformBackend: HostBackend + hamster_device::DeviceBackend {
     type Capture: VideoCapture;
@@ -50,13 +33,9 @@ pub trait PlatformBackend: HostBackend + hamster_device::DeviceBackend {
     async fn pyro_backend(&self) -> Result<rat_backend::codec::PyroWave> {
         rat_backend::codec::PyroWave::new().await
     }
-    /// Initialize the platform's system output capture before Ready.
-    async fn audio_source(
-        format: AudioFormat,
-        epoch: std::time::Instant,
-    ) -> Result<audio::Capture> {
-        audio::start(format, epoch).await
-    }
+    type Audio: AudioCapture;
+    /// Initialize the system output source before Ready.
+    async fn audio_source(format: AudioFormat, epoch: std::time::Instant) -> Result<Self::Audio>;
 }
 
 #[derive(Debug)]
@@ -97,7 +76,7 @@ impl Drop for CancelCommand {
     }
 }
 
-/// Wait on compio's blocking pool. Drop or timeout kills and reaps the helper.
+/// Wait on the shared blocking pool. Drop or timeout kills and reaps the helper.
 /// stdin and stdout are pumped concurrently so a full pipe cannot deadlock the worker.
 #[cfg(test)]
 pub async fn output(
@@ -120,7 +99,7 @@ pub async fn output(
     }
     let cancel = CancelCommand(Arc::new(AtomicBool::new(false)));
     let cancelled = cancel.0.clone();
-    let result = compio::runtime::spawn_blocking(move || {
+    let result = crate::worker_task(move || {
         let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take()
@@ -175,7 +154,7 @@ mod tests {
     }
     #[test]
     fn compio_helper_timeout_kills_and_reaps_process() {
-        compio::runtime::Runtime::new().unwrap().block_on(async {
+        crate::runtime().unwrap().block_on(async {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args(["--exact", "backend::tests::child_process_fixture"])

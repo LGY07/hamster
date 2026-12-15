@@ -9,6 +9,17 @@ use windows_sys::Win32::{
     UI::{Controls::*, HiDpi::*, Input::Pointer::*, WindowsAndMessaging::*},
 };
 
+// OS authorization failures affect this input capability, not the authenticated media session.
+fn pointer_error(operation: &str, error: std::io::Error) -> Error {
+    if error.raw_os_error() == Some(5) {
+        Error::Unsupported(format!(
+            "Windows {operation} denied (os error 5); touch disabled on this desktop"
+        ))
+    } else {
+        Error::Io(error)
+    }
+}
+
 pub(super) struct Touch {
     handle: usize,
     state: Contacts,
@@ -20,7 +31,10 @@ impl Touch {
             CreateSyntheticPointerDevice(PT_TOUCH, MAX_CONTACTS as u32, POINTER_FEEDBACK_DEFAULT)
         };
         if handle.is_null() {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(pointer_error(
+                "CreateSyntheticPointerDevice",
+                std::io::Error::last_os_error(),
+            ));
         }
         Ok(Self {
             handle: handle as usize,
@@ -64,14 +78,17 @@ impl Touch {
             )
         } == 0
         {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(pointer_error(
+                "InjectSyntheticPointerInput",
+                std::io::Error::last_os_error(),
+            ));
         }
         Ok(())
     }
     pub fn release(&mut self) -> Result<()> {
-        self.inject(&self.state.cancel())?;
+        let result = self.inject(&self.state.cancel());
         self.state = Contacts::default();
-        Ok(())
+        result
     }
 }
 impl Drop for Touch {
@@ -90,7 +107,10 @@ impl Dpi {
         let old =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if old.is_null() {
-            Err(std::io::Error::last_os_error().into())
+            Err(pointer_error(
+                "SetThreadDpiAwarenessContext",
+                std::io::Error::last_os_error(),
+            ))
         } else {
             Ok(Self(old))
         }
@@ -172,6 +192,17 @@ fn pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn access_denied_is_capability_failure_but_other_os_errors_stay_fatal() {
+        assert!(matches!(
+            pointer_error("test", std::io::Error::from_raw_os_error(5)),
+            Error::Unsupported(_)
+        ));
+        assert!(matches!(
+            pointer_error("test", std::io::Error::from_raw_os_error(8)),
+            Error::Io(_)
+        ));
+    }
     #[test]
     fn delta_frames_include_stationary_contacts_and_pin_release_locations() {
         let a = TouchContact {

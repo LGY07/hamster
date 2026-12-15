@@ -13,17 +13,20 @@ pub struct Desktop {
     handle: usize,
     name: [u16; 256],
     name_len: usize,
+    requested_access: u32,
 }
 impl Desktop {
     pub fn input() -> Result<Self> {
+        Self::open_input(DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW)
+    }
+    /// Open the active desktop with all rights already granted to the caller.
+    /// Does not change its ACL or activate/switch desktops.
+    pub fn input_for_injection() -> Result<Self> {
+        Self::open_input(0x0200_0000 /* MAXIMUM_ALLOWED */)
+    }
+    fn open_input(access: u32) -> Result<Self> {
         // SAFETY: Opens an owned handle; does not switch the user's desktop.
-        let handle = unsafe {
-            OpenInputDesktop(
-                0,
-                0,
-                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW,
-            )
-        };
+        let handle = unsafe { OpenInputDesktop(0, 0, access) };
         if handle.is_null() {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -31,6 +34,7 @@ impl Desktop {
             handle: handle as usize,
             name: [0; 256],
             name_len: 0,
+            requested_access: access,
         };
         let mut needed = 0;
         unsafe {
@@ -63,7 +67,8 @@ impl Desktop {
         if unsafe { SetThreadDesktop(self.handle as HDESK) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        tracing::info!(desktop = %String::from_utf16_lossy(&self.name[..self.name_len.saturating_sub(1)]), "worker bound to input desktop");
+        tracing::info!(desktop = %String::from_utf16_lossy(&self.name[..self.name_len.saturating_sub(1)]), requested_access = self.requested_access, receives_input = ?object_u32(self.handle as _, UOI_IO), "worker bound to input desktop");
+        log_context();
         Ok(())
     }
 }
@@ -153,4 +158,59 @@ impl Drop for ConsoleUser {
             std::process::abort();
         }
     }
+}
+
+fn object_u32(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    class: USER_OBJECT_INFORMATION_INDEX,
+) -> Option<u32> {
+    let mut value = 0u32;
+    let mut needed = 0;
+    // SAFETY: The output points to a live DWORD; handle is borrowed.
+    (unsafe {
+        GetUserObjectInformationW(
+            handle,
+            class,
+            (&mut value as *mut u32).cast(),
+            4,
+            &mut needed,
+        )
+    } != 0)
+        .then_some(value)
+}
+/// Read-only diagnostics: never switches desktops, changes tokens or injects input.
+pub fn log_context() {
+    let station = unsafe { GetProcessWindowStation() };
+    let mut name = [0u16; 256];
+    let mut needed = 0;
+    // SAFETY: The fixed UTF-16 output buffer is valid and its byte size is passed.
+    let named = unsafe {
+        GetUserObjectInformationW(
+            station,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            std::mem::size_of_val(&name) as u32,
+            &mut needed,
+        )
+    } != 0;
+    let station_name = if named {
+        String::from_utf16_lossy(&name[..name.iter().position(|v| *v == 0).unwrap_or(name.len())])
+    } else {
+        "unknown".into()
+    };
+    let mut flags = USEROBJECTFLAGS::default();
+    // SAFETY: The output points to the initialized flags structure; station is borrowed.
+    let flags_ok = unsafe {
+        GetUserObjectInformationW(
+            station,
+            UOI_FLAGS,
+            (&mut flags as *mut USEROBJECTFLAGS).cast(),
+            std::mem::size_of_val(&flags) as u32,
+            &mut needed,
+        )
+    } != 0;
+    let current = current_thread() as HDESK;
+    tracing::info!(station = station_name, station_visible = flags_ok && flags.dwFlags & windows_sys::Win32::UI::WindowsAndMessaging::WSF_VISIBLE as u32 != 0,
+        receives_input = ?object_u32(current, UOI_IO), thread_id = unsafe { GetCurrentThreadId() },
+        "Windows input context");
 }

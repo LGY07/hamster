@@ -1,6 +1,12 @@
 //! System output capture. Workers own platform handles and stop before session teardown.
 use crate::{Error, Result};
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "windows"),
+    all(target_os = "linux", feature = "pipewire-audio")
+))]
+use async_channel::Sender;
 use rat_core::protocol::AudioFormat;
 use std::{
     sync::{
@@ -14,15 +20,26 @@ use std::{
 #[cfg(all(target_os = "linux", feature = "pipewire-audio"))]
 mod pipewire;
 
+#[derive(Debug)]
 pub struct Chunk {
     pub timestamp_us: u64,
     pub samples: Vec<u8>,
 }
 
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "windows"),
+    all(target_os = "linux", feature = "pipewire-audio")
+))]
 struct Delivery {
     tx: Sender<Result<Chunk>>,
     oldest: Receiver<Result<Chunk>>,
 }
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "windows"),
+    all(target_os = "linux", feature = "pipewire-audio")
+))]
 impl Delivery {
     fn send(&self, chunk: Chunk) -> Result<()> {
         match self.tx.try_send(Ok(chunk)) {
@@ -39,7 +56,7 @@ impl Delivery {
 }
 
 pub struct Capture {
-    pub receiver: Receiver<Result<Chunk>>,
+    pub(crate) receiver: Receiver<Result<Chunk>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -58,6 +75,11 @@ fn failure(error: impl std::fmt::Display) -> Error {
 }
 
 // Keep encoder framing independent of OS callback chunk sizes.
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "windows"),
+    all(target_os = "linux", feature = "pipewire-audio")
+))]
 fn frame_bytes(format: &AudioFormat) -> usize {
     (format.sample_rate / 50) as usize * usize::from(format.channels) * 2
 }
@@ -67,6 +89,11 @@ pub async fn start(format: AudioFormat, epoch: Instant) -> Result<Capture> {
     let (ready_tx, ready_rx) = async_channel::bounded(1);
     let stop = Arc::new(AtomicBool::new(false));
     let cancelled = stop.clone();
+    #[cfg(any(
+        test,
+        all(target_os = "windows", feature = "windows"),
+        all(target_os = "linux", feature = "pipewire-audio")
+    ))]
     let delivery = Delivery {
         tx: tx.clone(),
         oldest: receiver.clone(),
@@ -84,7 +111,9 @@ pub async fn start(format: AudioFormat, epoch: Instant) -> Result<Capture> {
                 all(target_os = "windows", feature = "windows")
             )))]
             let result: Result<()> = {
-                let _ = (format, epoch, cancelled, delivery);
+                let _ = (format, epoch, cancelled);
+                #[cfg(test)]
+                let _ = delivery;
                 Err(Error::Unsupported(
                     "system audio capture unavailable".into(),
                 ))
@@ -108,7 +137,7 @@ pub async fn start(format: AudioFormat, epoch: Instant) -> Result<Capture> {
                 .map_err(|_| failure("could not initialize output monitor"))
         },
         async {
-            compio::time::sleep(std::time::Duration::from_secs(5)).await;
+            async_io::Timer::after(std::time::Duration::from_secs(5)).await;
             Err(failure("output monitor initialization timed out"))
         },
     )
@@ -243,9 +272,66 @@ fn windows_capture(
     result.and(stopped)
 }
 
+impl crate::AudioCapture for Capture {
+    async fn next_chunk(&mut self) -> Result<Chunk> {
+        self.receiver
+            .recv()
+            .await
+            .map_err(|_| failure("audio worker stopped"))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_trait_survives_cancelled_read_bounds_backlog_and_closes_on_drop() {
+        use crate::AudioCapture;
+        futures_lite::future::block_on(async {
+            let (tx, receiver) = async_channel::bounded(3);
+            let delivery = Delivery {
+                tx: tx.clone(),
+                oldest: receiver.clone(),
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut capture = Capture {
+                receiver,
+                stop: stop.clone(),
+                thread: None,
+            };
+            assert!(
+                futures_lite::future::poll_once(capture.next_chunk())
+                    .await
+                    .is_none()
+            );
+            for timestamp_us in 0..4 {
+                delivery
+                    .send(Chunk {
+                        timestamp_us,
+                        samples: vec![0; 4],
+                    })
+                    .unwrap();
+            }
+            for expected in 1..4 {
+                assert_eq!(capture.next_chunk().await.unwrap().timestamp_us, expected);
+            }
+            tx.send(Err(Error::Backend("endpoint failed".into())))
+                .await
+                .unwrap();
+            assert!(
+                capture
+                    .next_chunk()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("endpoint failed")
+            );
+            drop(capture);
+            assert!(stop.load(Ordering::Acquire));
+            assert!(tx.is_closed());
+        });
+    }
+
     #[test]
     fn frames_are_twenty_ms_s16le_at_every_protocol_rate() {
         for rate in [8000, 12000, 16000, 24000, 44100, 48000, 96000] {
@@ -268,7 +354,7 @@ mod tests {
             codec::{AudioCodecBackend, AudioDecoder, AudioEncoder},
             protocol::Track,
         };
-        compio::runtime::Runtime::new().unwrap().block_on(async {
+        futures_lite::future::block_on(async {
             let format = AudioFormat {
                 codec: rat_core::config::AudioCodec::Opus,
                 sample_rate: 48000,
@@ -286,7 +372,7 @@ mod tests {
                 let chunk = futures_lite::future::race(
                     async { capture.receiver.recv().await.unwrap().unwrap() },
                     async {
-                        compio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        async_io::Timer::after(std::time::Duration::from_secs(2)).await;
                         panic!("loopback did not deliver a frame");
                     },
                 )

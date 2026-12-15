@@ -1,3 +1,4 @@
+pub mod address;
 mod callback;
 mod host;
 mod token;
@@ -164,6 +165,11 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> SessionBuilder<V, 
     pub async fn connect<U: UdpSocket>(self, peer: SocketAddr) -> Result<Session<V, A, S, U>> {
         self.build()?.connect::<U>(peer).await
     }
+    /// Resolve a host:port using the system resolver, then connect.
+    /// The selected address must match the configured bind address family.
+    pub async fn connect_host<U: UdpSocket>(self, endpoint: &str) -> Result<Session<V, A, S, U>> {
+        self.build()?.connect_host::<U>(endpoint).await
+    }
     /// Convenience equivalent to `build()?.bind::<U>().await`.
     pub async fn bind<U: UdpSocket>(self) -> Result<SessionListener<V, A, S, U>> {
         self.build()?.bind::<U>().await
@@ -179,6 +185,19 @@ pub struct PreparedSession<V: VideoCodecBackend, A: AudioCodecBackend, S: Securi
     security: S,
 }
 impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security> PreparedSession<V, A, S> {
+    /// Resolve IP literals or DNS host:port with a five-second deadline.
+    /// Uses the first usable result matching config.bind; no handshake fallback is attempted.
+    /// For custom selection/preparation, use address::resolve then connect_prepared.
+    pub async fn connect_host<U: UdpSocket>(self, endpoint: &str) -> Result<Session<V, A, S, U>> {
+        let peers = address::resolve::<U::Timer>(endpoint).await?;
+        let peer = peers
+            .into_iter()
+            .find(|peer| peer.is_ipv4() == self.config.bind.is_ipv4())
+            .ok_or_else(|| {
+                Error::Config("no resolved address matches the bind address family".into())
+            })?;
+        self.connect::<U>(peer).await
+    }
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -402,7 +421,7 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket> Sess
     pub fn pending_inputs(&self) -> usize {
         self.io.pending_inputs()
     }
-    /// Reliable controls waiting for ACKs. Poll continuously to drive their delivery.
+    /// Total messages across both reliable channels waiting for ACKs. Keep polling.
     pub fn pending_controls(&self) -> usize {
         self.io.pending_controls()
     }
@@ -687,7 +706,7 @@ impl<S: Security, U: UdpSocket> SessionIo<S, U> {
     pub fn pending_inputs(&self) -> usize {
         self.transport.pending_inputs()
     }
-    /// Reliable controls waiting for ACKs. Poll continuously to drive their delivery.
+    /// Total messages across both reliable channels waiting for ACKs. Keep polling.
     pub fn pending_controls(&self) -> usize {
         self.transport.pending_controls()
     }

@@ -15,7 +15,7 @@ categories = ["hardware-support", "os"]
 rat-core = { path = "../rat-core", features = ["std"] }
 async-channel = { workspace = true }
 async-io = { workspace = true }
-blocking = "1"
+blocking = { workspace = true }
 futures-lite = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 nusb = { version = "0.2.9", default-features = false, features = ["smol"] }

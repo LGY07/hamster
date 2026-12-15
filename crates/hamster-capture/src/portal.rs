@@ -32,7 +32,7 @@ impl Drop for PortalSession {
     fn drop(&mut self) {
         if let Some(session) = self.0.take() {
             // Session has no automatic Close. A separate executor also works when
-            // cancellation drops this guard while the compio runtime is stopping.
+            // cancellation drops this guard while the caller's executor is stopping.
             let _ = std::thread::Builder::new()
                 .name("wheel-portal-close".into())
                 .spawn(move || {
@@ -119,7 +119,7 @@ impl Capture {
         futures_lite::future::race(
             async { self.frames.recv().await.map_err(failure)? },
             async {
-                compio::time::sleep(Duration::from_secs(5)).await;
+                async_io::Timer::after(Duration::from_secs(5)).await;
                 Err(failure("screen stream stalled"))
             },
         )
@@ -141,9 +141,7 @@ impl Capture {
             .clone()
             .ok_or_else(|| failure("no screen frame"))?;
         let format = format.clone();
-        compio::runtime::spawn_blocking(move || super::native::rgb24(&source, &format))
-            .await
-            .map_err(failure)?
+        blocking::unblock(move || super::native::rgb24(&source, &format)).await
     }
 }
 

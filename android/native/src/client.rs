@@ -209,15 +209,14 @@ pub fn parse_key(text: &str) -> Result<Zeroizing<[u8; 32]>> {
     Ok(key)
 }
 impl Request {
+    #[cfg(test)]
     fn config(&self) -> Result<(Config, SocketAddr)> {
-        let peer: SocketAddr = self
-            .endpoint
-            .trim()
-            .parse()
-            .map_err(|_| Error::Config("请输入 IP:端口，IPv6 使用 [地址]:端口".into()))?;
-        if peer.port() == 0 || peer.ip().is_unspecified() || peer.ip().is_multicast() {
-            return Err(Error::Config("无效的主机地址或端口".into()));
-        }
+        let peers = futures_lite::future::block_on(rat_session::session::address::resolve::<
+            AsyncNetTimer,
+        >(&self.endpoint))?;
+        self.config_for(peers[0])
+    }
+    fn config_for(&self, peer: SocketAddr) -> Result<(Config, SocketAddr)> {
         let codec = match self.codec.as_str() {
             "hevc" => VideoCodec::Hevc,
             "av1" => VideoCodec::Av1,
@@ -267,7 +266,21 @@ pub async fn run(
     if control.stopped.load(Ordering::Acquire) {
         return Ok(());
     }
-    let (config, peer) = request.config()?;
+    let resolved = futures_lite::future::race(
+        async {
+            Some(rat_session::session::address::resolve::<AsyncNetTimer>(&request.endpoint).await)
+        },
+        async {
+            control.cancelled().await;
+            None
+        },
+    )
+    .await;
+    let Some(peers) = resolved else {
+        return Ok(());
+    };
+    let peers = peers?;
+    let (config, peer) = request.config_for(peers[0])?;
     drive(config, peer, key, request, control, sink).await
 }
 async fn drive(
@@ -688,6 +701,9 @@ mod tests {
     }
     #[test]
     fn endpoint_validation_and_address_family() {
+        let (config, peer) = request("localhost:24800").config().unwrap();
+        assert!(peer.ip().is_loopback());
+        assert_eq!(config.bind.is_ipv4(), peer.is_ipv4());
         assert!(
             request("192.168.1.2:24800")
                 .config()

@@ -9,6 +9,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 #[derive(Default)]
 pub struct WindowsDevice {
     touch: Option<touch::Touch>,
+    touch_denied: bool,
     pads: BTreeMap<u64, crate::touchpad::Touchpad>,
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
@@ -17,6 +18,7 @@ impl WindowsDevice {
     pub fn new() -> Result<Self> {
         Ok(Self {
             touch: Some(touch::Touch::new()?),
+            touch_denied: false,
             pads: BTreeMap::new(),
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
@@ -68,13 +70,22 @@ impl WindowsDevice {
                 Ok(())
             }
             InputEvent::Touchscreen(ref frame) => {
+                if self.touch_denied {
+                    return Err(Error::Unsupported("synthetic touch disabled on this desktop; keyboard and mouse remain available".into()));
+                }
                 if self.touch.is_none() {
                     self.touch = Some(touch::Touch::new()?);
                 }
-                self.touch
+                let result = self
+                    .touch
                     .as_mut()
                     .unwrap()
-                    .apply(frame.device, &frame.contacts)
+                    .apply(frame.device, &frame.contacts);
+                if matches!(&result, Err(Error::Unsupported(_))) {
+                    self.touch_denied = true;
+                    self.touch.take(); // Destroy the native device; do not retain partially injected contacts.
+                }
+                result
             }
             InputEvent::Touchpad { device, ref event } => match event {
                 TouchpadEvent::Motion { dx, dy } => {
@@ -117,6 +128,10 @@ impl WindowsDevice {
         if let Some(touch) = &mut self.touch
             && let Err(e) = touch.release()
         {
+            if matches!(&e, Error::Unsupported(_)) {
+                self.touch_denied = true;
+                self.touch.take();
+            }
             error = Some(e);
         }
         for key_usage in self.keys.clone() {
@@ -143,14 +158,27 @@ impl Drop for WindowsDevice {
         let _ = self.release_all();
     }
 }
+// SendInput may report zero without setting an error when UIPI blocks injection.
+// Keep media alive for desktop/authorization failures, but preserve other I/O errors.
+fn send_error(error: std::io::Error) -> Error {
+    match error.raw_os_error() {
+        Some(0 | 5) => Error::Unsupported(format!(
+            "Windows SendInput unavailable on this desktop (os error {}); check session, integrity level and UIPI",
+            error.raw_os_error().unwrap()
+        )),
+        _ => Error::Io(error),
+    }
+}
 fn send(input: INPUT) -> Result<()> {
     // SAFETY: INPUT is initialized and the pointer/size describe one live value.
-    if unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) } == 1 {
+    if unsafe {
+        windows_sys::Win32::Foundation::SetLastError(0);
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32)
+    } == 1
+    {
         Ok(())
     } else {
-        Err(Error::Backend(
-            "SendInput failed (check desktop session, integrity level and UIPI)".into(),
-        ))
+        Err(send_error(std::io::Error::last_os_error()))
     }
 }
 fn unicode_text(text: &str) -> Result<()> {
@@ -177,6 +205,7 @@ fn unicode_text(text: &str) -> Result<()> {
             .collect();
         // SAFETY: All INPUT values are initialized and the slice remains live during SendInput.
         let sent = unsafe {
+            windows_sys::Win32::Foundation::SetLastError(0);
             SendInput(
                 inputs.len() as u32,
                 inputs.as_ptr(),
@@ -184,6 +213,7 @@ fn unicode_text(text: &str) -> Result<()> {
             )
         };
         if sent != inputs.len() as u32 {
+            let error = send_error(std::io::Error::last_os_error());
             // Best-effort release after partial injection; never retry already inserted text.
             for unit in character.encode_utf16(&mut units) {
                 let _ = send(INPUT {
@@ -199,9 +229,7 @@ fn unicode_text(text: &str) -> Result<()> {
                     },
                 });
             }
-            return Err(Error::Backend(
-                "Unicode SendInput failed (check UIPI)".into(),
-            ));
+            return Err(error);
         }
     }
     Ok(())
@@ -340,6 +368,18 @@ impl crate::DeviceBackend for WindowsDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn send_input_denial_is_nonfatal_but_other_io_errors_are_preserved() {
+        for code in [0, 5] {
+            assert!(matches!(
+                send_error(std::io::Error::from_raw_os_error(code)),
+                Error::Unsupported(_)
+            ));
+        }
+        assert!(
+            matches!(send_error(std::io::Error::from_raw_os_error(8)), Error::Io(error) if error.raw_os_error() == Some(8))
+        );
+    }
     #[test]
     fn hid_mapping_keeps_extended_keys_distinct() {
         assert_eq!(scan(4), Some((0x1e, false)));

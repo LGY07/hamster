@@ -1,9 +1,168 @@
 # hamster 工作区交接
 
-更新日期：2026-12-13。适用于整个工作区；历史记录与当前代码冲突时以代码和用户最新指令为准。
+更新日期：2026-12-15。适用于整个工作区；历史记录与当前代码冲突时以代码和用户最新指令为准。
+
+## Android 当前设备尺寸（2026-12-15，当前）
+
+- 共用 ProfileControls 的分辨率选项新增“当前设备尺寸 宽 × 高”，适用于实例创建/编辑和默认配置。取当前显示器物理像素（显示模式不可用时回退 displayMetrics），横屏长边为宽，奇数向下取偶数以满足编码校验；不使用分屏窗口或扣除系统栏后的区域。点击填入宽高草稿，保留原保存/放弃逻辑；不新增自动跟随或持久化模式。
+- Android assembleDebug/lintDebug、git diff --check 通过，日志 android/build/device-resolution-*。APK 已生成；ADB 无在线设备，未安装/未打开界面，未更改用户已保存配置。
+
+## Session DNS 连接地址（2026-12-15，当前）
+
+- SessionBuilder/PreparedSession 新增 connect_host::<U>(host:port)，保留 connect(SocketAddr) 避免破坏旧调用的 parse 类型推导。session::address::resolve::<Timer> 提供公共异步解析，供自定义 selection/prepare 使用；支持域名、IPv4、带方括号 IPv6，显式非零数字端口，拒绝通配/组播结果，去重并保留系统顺序。
+- DNS 只使用 workspace blocking 的系统解析，不引入执行器或其他阻塞池；等待上限 5 秒，已运行的系统调用可能在取消/超时后继续完成。SDK 选第一个匹配 Config.bind 地址族的地址，不自动重试其他地址；Android 按首个可用结果选绑定地址族，解析期间支持取消，界面提示已同步。协议仍 v1，线格式及密钥认证不变，根 README 本轮未改。
+- session 102 单元通过/1 ignored、12 三运行时协商、5 SDK、2 doctest 通过，SDK 回环通过 localhost 进行真实握手；native 36 单元通过/硬件 ignored，指定 features all-targets 严格 Clippy、fmt/diff、Android assembleDebug/lintDebug 通过。日志 android/build/dns-*。APK 已生成，但 ADB 无在线设备，重连 192.168.2.57:38039 超时且 mDNS 无发现，因此本轮未安装、未做平板域名实机串流。
+- 上一轮输入诊断清理版的待确认部署现已完成：安装日志 DEPLOY_SUCCESS，重复安装 SCM PID 31728 不变，安装 exe 与 target/release 哈希相同。只读状态核对未重启服务；输入是否恢复仍待用户触摸/鼠标/键盘实测，不能宣称已修复全部输入。
+
+## Windows 输入不可用调查（2026-12-15，进行中）
+
+- 用户反馈所有输入不可用。只读查询运行中代理：LocalSystem、Session 1、完整性 0x4000、TokenUIAccess=0；不是 Session 0 或普通用户完整性。线程模拟仅见用户音频端点相关线程；不能以音频的用户模拟推定输入线程降权。
+- 输入桌面原只以 READOBJECTS|WRITEOBJECTS|CREATEWINDOW 打开，成功 SetThreadDesktop 不代表句柄具有完整输入访问权。新增 Desktop::input_for_injection 以 MAXIMUM_ALLOWED 请求调用方已获授权的桌面权限，不改 ACL、不调用 SwitchDesktop；采集仍保留原权限。此项是待实机确认的修正，不提前认定根因。新日志区分 CreateSyntheticPointerDevice、InjectSyntheticPointerInput 和 SetThreadDpiAwarenessContext 的拒绝位置。
+- 已部署首版诊断/句柄修正，启动日志确认 WinSta0 可见且 UOI_IO=1；排除错误窗口站和主线程非活动桌面。只读令牌检查日志 android/build/inspect-input-context.log。Windows 测试和严格 Clippy/Release 构建通过（input-context-*）；未自动注入或移动鼠标、未切换桌面。等待用户在平板重连分别验证触摸/鼠标/键盘，不能宣称恢复。
+
+## 侧栏断连、采集抽象与线程池（2026-12-15，当前）
+
+- Android 侧栏打开后 releaseCapture → captureStop → ReleaseAll；旧主机两次在绑定 Default 桌面后因 os error 5 结束会话。首次部署后用户自行连接产生的新日志确认 inject-input 的合成触摸权限拒绝，随后还有 SendInput 拒绝导致结束；因此不只是 ReleaseAll 或网络超时。未自动操作侧栏，不能宣称已完成侧栏全流程复测。现将合成触摸创建、注入及 DPI 上下文的权限拒绝，以及 SendInput 拒绝/无错误码失败转为能力不可用，清理触点/销毁合成设备并继续尝试释放键鼠；其他 I/O 错误仍传播。输入工作任务增加操作日志及限频能力警告，新增 ReleaseAll 能力失败后仍处理后续隐私请求的回归。
+- 新增 hamster-capture：VideoCapture、AudioCapture、PrivacyControl，承接原 wheel 的 Windows DXGI/GDI、WASAPI、隐私、桌面资源与 Linux Portal/PipeWire 实现；wheel 只保留组合、编码器选择和产品生命周期，输入/USB 仍在 hamster-device。Linux 隐私明确 Unsupported，没有新增单窗口选择能力。视频 prepare 幂等，音频保留容量三、20 ms 分块和丢旧块语义，取消/错误/Drop 行为有回归。
+- 库项目优先 MIT OR Apache-2.0；新 capture 已附两份许可证，现有通用库也为双许可证。wheel 应用保留其原 LGPL-3.0-only；第三方原生依赖许可证仍需分别遵守。
+- 通用阻塞任务统一使用 workspace 的 blocking 1，包括输入授权、设备枚举、Portal 转换和 wheel 的编码/mDNS/设备任务及测试辅助任务。禁止新增 compio/tokio spawn_blocking、block_in_place、Rayon 或自建通用阻塞线程池。OS 资源需要固定线程的采集、消息循环、输入钩子等专用线程保持各自生命周期，不作为可共享任务池。wheel::runtime 将 compio 内置阻塞池上限设为零；该运行时仅用于 UDP/定时器，禁止 compio 文件/DNS/Asyncify 操作，需阻塞的工作交 blocking。Windows 回环已验证禁用后 UDP bind/connect/send/recv、定时器、工作任务及 panic 回传。capture 本身不依赖 compio 执行器；core 仍传递依赖 compio-buf 缓冲契约。
+- docs 除协议外的 Markdown 已合并至本文下方的“项目结构与职责”“数据路径、调度与资源边界”，原文件移除，子 crate 引用已更新；项目根 README 保持不变。
+- Windows Release：capture 5 单元通过/9 硬件 ignored，device 21 通过/1 ignored，wheel 23 库单元、4 二进制单元、7 CLI 通过；指定 Windows/USB features all-targets 严格 Clippy --no-deps、capture 无平台 Clippy、格式、diff 检查与 wheel Release 构建通过。日志 android/build/capture-split-*。Linux wayland 交叉检查因缺少目标 FFmpeg/sysroot 未完成，不能沿用拆分前的通过记录；未运行 ignored 硬件/关屏/锁屏或自动侧栏交互。协议版本及 Android 源码未改，本轮不重装 APK。
+- 最终构建已更新 D:\Hamster 并重启：SCM PID 37780、SYSTEM daemon PID 14276、UDP 0.0.0.0:24800 已就绪，exe 哈希与构建一致；重复 install 不改 SCM PID，唯一受管防火墙规则及配置哈希不变。旧 exe 备份 hamster-wheel.exe.backup-20261215-160822。首次部署后的真实连接只验证触摸拒绝不再立即结束，最终补齐 SendInput 路径后的新连接/侧栏复测尚未进行；当前修复保证输入权限失败不终止媒体，不宣称恢复了 Windows 拒绝的输入能力。
+
+## 项目结构与职责
+
+以当前源码为准；协议布局见 [PROTOCOL.zh-CN.md](docs/PROTOCOL.zh-CN.md)，队列、复制及调度见 [数据路径](#数据路径调度与资源边界)。历史验证记录位于本文后续交接记录，其中旧进程、设备地址、测试数量和阶段结论不代表当前运行状态。
+
+### 工作区分层
+
+| 目录 | 职责 | 依赖边界 |
+| --- | --- | --- |
+| [rat-core](crates/rat-core/) | 协议类型、配置与编解码/安全/I/O/宿主契约 | 不依赖其他项目 crate；默认 no_std，无 alloc |
+| [rat-session](crates/rat-session/) | 鉴权协商、会话生命周期、传输与发现 | 生产代码只依赖 rat-core 契约，不选择运行时/编解码实现 |
+| [rat-backend](crates/rat-backend/) | 加密、编解码及运行时适配器 | 只依赖 rat-core，不依赖 rat-session |
+| [hamster-input](crates/hamster-input/) | 主控端输入采集、物理 USB、Android 授权桥 | 使用 rat-core 类型，不负责网络和远端注入 |
+| [hamster-device](crates/hamster-device/) | 受控端输入注入、虚拟 USB/IP 接入 | 使用 rat-core 类型，不负责网络协商 |
+| [hamster-capture](crates/hamster-capture/) | 桌面视频、系统音频、隐私控制及平台资源 | 使用 core 类型，Windows GPU 句柄来自 backend；不依赖 session/device 或指定执行器 |
+| [hamster-wheel](crates/hamster-wheel/) | 桌面主机、配置、服务和产品生命周期 | 组合 session/backend/capture/device；当前每次服务一个主控 |
+| [android/native](android/native/) | JNI、网络线程、媒体桥接、输入与 USB 调度 | 组合 session/backend/input；正常依赖不引入 Tokio |
+| [android/app](android/app/) | Compose UI、存储、权限、MediaCodec/AudioTrack/Surface | 通过 JNI 使用会话；平台输入 Kotlin 桥来自 hamster-input/android |
+
+rat-session 的 rat-backend 依赖仅用于测试和示例。test-* features 配置这些开发后端，不能据此把运行时选择上移到会话库。compio、tokio、mdns-sd、evdev 和 Windows API 依赖按使用 crate 声明，通用依赖由工作区管理。
+
+### 会话内部边界
+
+- session.rs 及 session/：Builder、认证、权限与会话 API；host.rs 负责宿主准备，callback.rs 独占同端口接收并分发同步回调，token.rs 管理凭据。
+- transport.rs：连接、收发状态及维护驱动；transport/config.rs 保留本地兼容配置，stats.rs 定义统计，wire.rs 集中数据报和有界序列化，tests.rs 保留传输回归。
+- scheduling.rs：与方向无关的轨道期限、原始帧 FIFO 与补发轮转；recovery.rs：重组、按轨排序、缺片与关键帧恢复。
+- flight.rs：包级 ACK 和在途预算；congestion.rs：CDG；fec.rs：RS 工作区；timing.rs：时钟观测；fragment_map.rs：重组位图。
+- codec.rs：会话的静态编解码组合；backend.rs：宿主运行时生命周期；discovery/：mDNS 公告与浏览。
+
+结构拆分保留 transport::StreamConfig、transport::Stats 和 crate 内部导入路径。wire 为私有模块；随后 USB 独立通道在 Reliable/Ack 中加入通道字段，版本仍为开发期 1，两端需同步更新。收发状态仍由 transport 统一持有；继续拆分发送/接收前应先明确状态所有权，避免制造跨模块可变状态和两套维护循环。
+
+### 产品配置与平台边界
+
+主控端通过 TransportConfig 选择本次上下行策略，宿主通过 TransportCapabilities 验证。wheel TOML 仅 daemon/token，拒绝旧 stream/backend 小节；SDK 的本地兼容配置与能力限制接口仍保留。应用默认值只用于新实例或显式恢复草稿，不反向改写远端配置。
+
+Windows 桌面绑定和采集资源由 hamster-capture 管理；服务身份与会话生命周期属于 wheel；SCM 服务代理在活动控制台会话启动 SYSTEM daemon，采集和输入线程独立重绑桌面。普通前台启动不自动提权。Linux Portal 授权和 PipeWire 采集由 hamster-capture 实现，wheel 在监听前调用 prepare。输入协议、平台注入、物理 USB 和虚拟 USB 各有不同职责，不能因协议可用而推定驱动或硬件可用。
+
+### 本次检查与仍需关注的边界
+
+已处理传输单文件混合配置/线格式/统计/测试的问题；已将协议文档的历史追加说明合并，整理并合并数据路径说明，修正 Android 和子 crate 指南中的旧描述。八个 crate 的依赖职责仍符合上述方向。
+
+仍存在以下跨模块限制，不能把局部优化当成已解决：
+
+- USB 已与控制/输入分离可靠序号、ACK、窗口和排序，共用 flight/CDG/pacer 及总积压额度；USB 各设备仍共用一个有序通道。共享网络预算耗尽仍会共同等待，任一通道可靠超时仍终止会话。
+- 共用 flight/pacer 不等于端点隔离、公平性或大关键帧延迟已解决；RS 固定协商，尚无自适应冗余。
+- Windows 桌面切换目前丢弃触发切换的单项输入，尚无整批输入队列的桌面代次标记；安全桌面、关屏和音频端点恢复需实机验证。
+- JNI token、RS 工作区和内联容器减少特定复制/分配；采集读回、编码上传、部分 JNI 和 compio 接收复制仍存在。
+
+### 无桌面验证
+
+从工作区根目录运行：
+
+~~~sh
+cargo fmt --all -- --check
+cargo test -p rat-session --features test-pcm,test-async-net,test-tokio,test-compio
+cargo clippy -p rat-session --all-targets --features test-pcm,test-async-net,test-tokio,test-compio --no-deps -- -D warnings
+cargo check -p rat-core --no-default-features
+cargo check -p rat-core --no-default-features --features alloc
+~~~
+
+不要自动运行 ignored 硬件测试、桌面场景、锁屏、关屏或服务启停。跨平台静态检查不证明实机支持；本次结果见交接文首。
+
+## 数据路径、调度与资源边界
+
+本文描述当前实现；线上字段与合法性约束见 [协议](docs/PROTOCOL.zh-CN.md)，模块归属见 [项目结构](#项目结构与职责)。
+
+### 编码与发送
+
+hamster-capture 的视频采集线程由 wheel 调度，通过容量一的原始帧队列交给编码任务，过载时替换尚未编码的旧帧；已编码参考帧保持顺序。编码器返回 MediaPackets（单包内联，多包堆回退），载荷为 Bytes。
+
+transport::EncodedMedia 只编码短媒体头，分片时读取原 Bytes；CachedMedia 使用内联 32 字节头和共享载荷，缓存不再整帧复制。发送 UDP 包仍须将头和载荷填入连续缓冲并加密，单片补发也需复制，不能称零拷贝。发送缓冲最多缓存三个。
+
+每个方向独立使用 scheduling 的每轨 FIFO：视频最多两帧，两条音频轨各三帧，共享 32 MiB 原始发送载荷上限。满时返回错误，不静默丢弃已编码依赖帧。每轮视频一片、音频最多八片；原始媒体与补发交替获得机会，每轨补发最多 64 片。发送缓存视频 32 帧、两条音频轨各 16 帧，共享 32 MiB，期限与接收策略一致。
+
+可靠消息窗口按控制/输入/USB 分类轮转，每批最多四条，并与媒体交替；控制/输入共用 Control 通道，USB 使用独立 Usb 通道，各自维护序号、32 条发送窗口、ACK、重试 RTT 和接收排序。原 64 条总发送积压及 64 项总接收重排/事件上限保留，USB 各最多占 28 项，不能占满非 USB 准入槽位。两通道在 ready 待交付时先取控制/输入；媒体发送回调的未处理屏障也只约束其所属通道。USB 各设备及端点之间仍共用同一 USB 顺序，跨通道不保证顺序。Android 输入每轮最多四条，启用 USB 时最多三条；USB 每轮最多 16 条，并为控制保留四个可靠积压槽。临时输入批次内联四槽，不增加队列容量。
+
+### 网络预算与恢复
+
+原始媒体、RS、补发和可靠数据共用字节 flight、CDG 与 pacer。消息 Ack(channel,id) 结束相应通道的可靠重试；MediaAck 确认认证包并释放网络预算。背压拒收不确认，重复区间不重复记账；可靠重试使用新包序号和独立网络预算。握手尚未启用发送限速时不登记 flight。媒体与可靠统计分开，总在途为两者之和。pending_controls() 保持报告两个可靠通道的总未确认数量，现有 Android/wheel 生产者背压预算继续有效；不是只统计 Control 通道。USB 长期失联导致可靠交付超时仍结束整个会话，共享窗口耗尽时输入也可能等待网络预算，不能称端点或故障隔离。
+
+关闭 CDG 后仍按固定速率 pacing，允许最多四个 MTU 的迟醒追赶；CDG 追赶保留 100 微秒。ACK、恢复反馈和时钟采样可抢先，但计入 pacing 债务。CDG 依靠包级 ACK 采样交付/RTT/丢失，100 ms Feedback 仅供累计观测。
+
+CDG 使用协商参数、RTT 轮次、延迟梯度和丢包退让；默认初始 RTT 20 ms、窗口 10 包、延迟梯度 2 ms、最短延迟退让间隔 500 ms、概率系数 18。每 max(8 SRTT,1秒) 汇总稀疏丢包：至少 8 MSS 确认、损失比例不超过 3%、周期最低 RTT 未超过基线加 max(2×probe_queue_budget_ms,10ms) 时，不反复减半。缺少证据或排队明显时仍退让；flight 超时和反馈黑洞不豁免。flight 无 ACK 预算释放阈值 max(4 RTT,200 ms)，CDG 黑洞判断 max(4 SRTT,500 ms)，这两个门槛含义不同。
+
+接收视频最多 64 帧、两条音频轨各 32 帧重组额度，共享 32 MiB 预留上限。视频按方向协商期限，音频组装、NACK 可行性和发送缓存统一取 min(协商期限,40 ms)。按轨排序独立进行，完整关键帧等待至少 20 ms 乱序宽限后可跳过损坏参考链。NACK 仅修复已知空洞，不能恢复完全未见且没有元数据的整帧。
+
+异步发送取消通过 RAII 释放 busy/撤回未完成 flight，已入队媒体载荷仍共享保留，后续维护继续发送。可能使用新序号重试同片，不承诺网络只发送一次。持续驱动 poll/tick 是可靠重试、过期清理和反馈工作的前提。
+
+### 分配与复制
+
+| 路径 | 当前复用 | 仍有的分配/复制 |
+| --- | --- | --- |
+| 重组位图 | FragmentMap 的 256 片内联位图；RS 缺片为 u32 | 超出 256 片用堆位图；完整帧缓冲仍分配并初始化 |
+| ACK | 四区间 SmallVec 内联，解码先用最多 32 项 ArrayVec | 超过四区间可堆分配，超过 32 项拒绝 |
+| RS | 每调用线程最多八种维度实例，40×1000 字节工作区；短组重置补零 | 发送缓存的校验结果须拥有独立缓冲 |
+| 编码批次 | MediaPackets 单包内联 | 多包和 flush 可堆回退；解码仍为 Vec |
+| compio UDP | 保留一个挂起接收 Future 和 64 KiB 缓冲，跨取消接续 | 有效载荷复制至调用者缓冲；适配器为执行器本地 Rc/RefCell |
+| async-net/tokio UDP | 使用调用者自有初始化缓冲 | 不通过 compio 的中转缓冲 |
+
+不为减少单次分配而放大全部 Datagram 变体；载荷预算、队列容量与取消语义须独立保持。
+
+### Android 媒体桥接
+
+网络线程交付媒体，解码/显示在媒体线程。PyroWave CPU/GPU 通过 native_frames 注册共享 MediaPacket，以不透明的单次消费 token 进入 Kotlin 三项有界队列；每会话最多八个未消费注册项。消费、拒收、丢弃、关闭、finally 和回调错误均释放；入队/清空串行处理关闭竞态。
+
+全局 token 表仅在注册/取走时短暂加锁，解码和 GPU 提交在锁外。Pyro 解码器全局表只查找 Arc，每实例锁控制解码/表面提交，销毁在全局锁外。旧 byte[] 独立入口保留；MediaCodec、音频及 CPU 像素回传仍有复制。GPU Surface 通路避免整帧 GPU 读回和 JNI IntArray，但主机采集与编码上传仍可能经过 CPU。
+
+### 平台隐私与测量
+
+Windows hamster-capture 隐私实现先应用采集排除黑屏遮罩及静音事务，再通过自有窗口请求 SC_MONITORPOWER；PrivacyApplied 仅确认遮罩，不验证显示器物理电源。输入唤醒后保留遮罩，不循环强制关屏。首次成功隐私请求若开启黑屏，退出时先请求 LockWorkStation，最多等待两秒确认，再亮屏、恢复音量、移除遮罩。失败仍清理资源，强杀无法保证恢复。服务模式、安全桌面和端点恢复的实机边界见 [wheel](crates/hamster-wheel/README.md)。
+
+本地回调间隔、GPU submission、Canvas post 和估算帧龄均不是物理屏幕延迟。时钟估计带误差，启动等待和末尾停顿可能不在回调间隔统计内。SBO、token 和 RS 工作区复用已减少指定路径的分配/复制，尚无受控完整桌面前后对照证明帧率、延迟或整体无回归。局部回环和丢包模拟通过也不等于真实网络观看流畅、USB 吞吐或公平性已验证。
 
 
+## 服务重复安装与防火墙（2026-12-15，当前）
 
+- Windows service install 创建或原位更新唯一 HamsterWheel.Managed.StreamUdp 规则：绑定当前 exe、配置 daemon.bind 的非零 UDP 端口，来源 LocalSubnet；不会改动其他规则。已存在且同路径服务可运行中重复安装并修复规则，路径变化须先停服再安装，无需卸载；配置端口改变后仍须重启监听。规则失败明确报告注册已存在、可重试修复，卸载仅删除受管规则，支持服务已删后的清理重试。保留配置、凭据、日志；不复制程序，不自动启动。
+- Linux systemd 用户服务也支持重复安装：同内容保留运行状态，路径变化须停止后原子更新 unit，daemon-reload/enable 可重试；未在 Linux 实机验证。
+- wheel Windows Release 24 单元/4 二进制/7 CLI 通过，9 硬件 ignored；含防火墙脚本替身生命周期、重复安装/路径变更、systemd 首次安装和路径引用回归。all-targets 严格 Clippy --no-deps、Release 构建、格式和 diff 检查通过。日志 android/build/service-install-*。
+- 已按用户授权更新 D:\Hamster 服务并备份旧 exe，实际安装两次后仍只有一条局域网 UDP24800 规则，重复安装期间 SCM PID 未改变；配置哈希保持不变。修复前平板探测无回复，修复后随机未知凭据 HELLO 连续三次获得匹配 RSJ1 拒绝响应，证明 UDP 双向可达，未做认证串流或占屏测试。部署日志 android/build/deploy-service-installer.log；服务已恢复 Running。
+
+## USB 独立可靠通道、共用预算（2026-12-15，当前）
+
+- Reliable/Ack 新增 ReliableChannel（Control=0、Usb=1）；控制/输入与 USB 分别维护可靠序号、32 条发送窗口、接收排序、消息 ACK 和重试 RTT。USB 所有生命周期/请求/数据/完成仍在同一 USB 通道内部保序，各设备/端点未进一步隔离。媒体发送回调的未处理屏障也改为按通道生效，不再重新引入跨通道阻塞。
+- 共用原有总 64 条发送积压、64 项接收重排/事件及内存预算；USB 发送/接收积压各最多 28 项，为非 USB 留准入空间。共用包序号、flight/CDG/pacer，消息 ACK 按通道匹配但不释放包级 flight，MediaAck 仍统一释放网络预算。pending_controls() 保留全部可靠消息总数语义，Android/wheel 生产者原预算继续生效。共享预算耗尽仍共同等待，USB 长期失败达到可靠超时仍终止整个会话。
+- 版本保持开发期 1，线格式与旧构建不兼容，两端须同步更新；协议、结构、数据路径和产品说明已同步，根 README 不改。通道分类只读取两个 Postcard 枚举标识，避免扫描队列时复制 USB 载荷；完整消息与权限检查仍在会话交付前执行。
+- 无桌面回归：session 101 单元通过（1 ignored）、12 三运行时协商、5 SDK、2 doctest；新增真实认证 UDP 的 USB 缺口不阻塞输入、控制缺口不阻塞 USB、同号 ACK 隔离、独立窗口/重试 RTT、背压保留槽、共享 callback 发送状态与通道屏障/路由回归。native 36 单元、wheel 17 单元/4 二进制/7 CLI 通过，硬件仍 ignored。session/native/wheel 指定 Windows/USB/三运行时 features 的 all-targets 严格 Clippy --no-deps、格式及 diff 检查通过；Windows windows,usbip-win2 动态 FFmpeg Release 和 Android assembleDebug/lintDebug 构建成功。日志 android/build/usb-channel-*。未执行占屏、USB 实物负载或丢包观看测试，未部署/重启当前主机、服务或平板，未改用户配置/凭据。
+
+## 项目结构与文档整理（2026-12-15，当前）
+
+- 传输模块拆出 transport/config.rs、stats.rs、wire.rs、tests.rs，公开路径及线格式保持不变。结构与仍存宏观限制见 本文“项目结构与职责”；恢复 本文“数据路径、调度与资源边界”，集中描述队列、flight/pacer、复制、取消与验证边界。
+- 协议文档合并历史追加规则，补全 Datagram 0–8 主表、双向策略字段/范围、ACK/NACK 和按轨期限；平台与实现细节移至数据路径文档。子项目文档修正密钥来源、FEC、编解码批次、compio 复制/线程限制、输入能力、驱动命令、Android SDK 与草稿保存语义。根 README 不修改。
+- 本轮 Windows 无桌面验证：session 95 单元通过（1 ignored）、12 三运行时协商、5 SDK、2 doctest 通过；session all-targets 严格 Clippy --no-deps、wheel Windows/Android JNI 的本机 all-targets check、core 默认无特性及 alloc-only check、格式和 diff 检查通过，文档相对链接目标均存在。未构建或安装 APK、未执行 Android/Linux 目标检查或硬件实测，未启停主机/服务、未改用户配置。
+- 下方按时间记录的旧实现、旧命令、测试数量和运行状态仅适用于当时；出现冲突时以文首最新记录、当前源码与用户最新指令为准。缺失的历史 tools 脚本不是当前验证入口，不据旧路径推定文件仍存在。
 
 ## wheel 移除 stream 配置（2026-12-15，当前）
 
@@ -46,7 +205,7 @@
 
 - 用户要求实现数据路径分析中的前两项；不进行占屏场景测试。RS为每调用线程最多8种维度实例和40x1000字节分片工作区，短组/长组复用且重置补零；发送只为缓存校验结果拥有独立缓冲，恢复使用(buffer,present)接口，不再逐次分配已有片Vec/克隆校验片。接收准入、期限、协商和线格式不变。
 - Pyro CPU/GPU表面通路由JNI byte[]往返改为原生共享MediaPacket/Bytes的单次消费token。Kotlin仍为原3项队列；全局表仅短锁注册/取走，每会话最多8个未消费项。丢帧、拒收、关闭、finally与回调错误均释放；入队/清空串行，避免关闭竞态。解码和GPU提交在注册表锁外；旧byte[]独立调用入口保留并共用处理逻辑。MediaCodec/音频、CPU像素回传Java仍有复制。
-- 文档docs/DATA-PATH.zh-CN.md已同步。性能收益尚无整条桌面串流对照，不能将分配与复制减少当作实测延迟/帧率结论。
+- 文档本文“数据路径、调度与资源边界”已同步。性能收益尚无整条桌面串流对照，不能将分配与复制减少当作实测延迟/帧率结论。
 
 - 最终验证：session 95 单元、12 三运行时协商、5 SDK、2 doctest，native 36 单元通过（原硬件项仍 ignored），含RS工作缓冲地址复用/缓存上限/尾片清零、native token配额/单次消费/共享载荷及真实CPU编码帧解码。相关crate指定Windows/USB/三运行时features all-targets严格Clippy通过；Windows Release、Android assembleDebug/lintDebug通过，APK安装到192.168.2.57:37003成功。无界面NativeSmoke PASS，新增CPU/GPU token JNI入口非法token拒绝及幂等释放检查。日志android/build/path-reuse-*。未做真实GPU表面完整串流或桌面性能前后对照；未启动主机或更改用户配置。
 
@@ -56,7 +215,7 @@
 - ACK维护表/快照/收包统一SmallVec<[AckRange;4]>，常见四区间内联，更多才堆分配、硬上限32。接收先ArrayVec<_,32>有界解码，33项直接拒绝；不将512字节固定数组放入Datagram撑大所有媒体变体。新增0/1/32项原Vec Postcard字节兼容及33项拒绝回归。
 - Android临时输入批次ArrayVec<_,4>，USB启用仍最多3条，否则4条；锁内取出、锁外发送，原顺序/合并/可靠预算/先注册通知语义保留。
 - rat-core::codec::MediaPackets为SmallVec<[MediaPacket;1]>，VideoEncoder::encode/flush和AudioEncoder::encode及所有组合/会话/FFmpeg/PyroWave/Opus/PCM/wheel通道已接入；单包内联，多包和flush仍可堆回退并保序。外部Rust编码扩展需迁移返回类型，Vec可collect；码流仍Bytes、解码结果仍Vec。协议v1线格式不变。smallvec/arrayvec统一workspace依赖，rat-core只在alloc启用smallvec。
-- 保持用户不占屏约束：未启动固定桌面场景或串流画面，使用后台合成帧编码/完整会话回环、构建及无界面JNI冒烟；未验证完整桌面工作流性能收益，不把分配消除解释成帧率或延迟改善。文档docs/DATA-PATH.zh-CN.md和PROTOCOL.zh-CN.md已更新。
+- 保持用户不占屏约束：未启动固定桌面场景或串流画面，使用后台合成帧编码/完整会话回环、构建及无界面JNI冒烟；未验证完整桌面工作流性能收益，不把分配消除解释成帧率或延迟改善。文档本文“数据路径、调度与资源边界”和PROTOCOL.zh-CN.md已更新。
 
 - 最终验证：session 94 单元、12 协商、5 SDK、2 doctest，native 35 单元及 core 批次/协议测试通过；backend/wheel 测试通过（硬件项按原设置 ignored）。相关 crate 的指定 Windows/USB/三运行时 features all-targets 严格 Clippy 通过，rat-core 无默认 feature 与 alloc-only 检查通过。Windows Release、Android assembleDebug/lintDebug 构建通过，APK 已安装，非 UI NativeSmoke PASS；git diff --check 通过。日志 android/build/sbo-batches-*。没有完整桌面性能前后对照结果。
 
@@ -71,7 +230,7 @@
 
 - async-channel/async-io/event-listener/futures-lite 统一到 workspace.dependencies；原调用点继承，保持std/race有效特性。完成实际工作流对照后，依用户要求移除 tachyonix/async-event 实验依赖、特性和适配层，保持 async-channel/event-listener。
 - 移除候选前最终session91单元/12协商/5 SDK/2 doctest、native36、wheel17单元/4主程序/7 CLI通过，默认/候选严格Clippy通过，Android构建/Lint/安装及NativeSmoke通过。候选移除后native35项、wheel17单元/4主程序/7 CLI及严格Clippy通过，Windows Release重建；Android assembleDebug/lintDebug通过，清理版APK已安装，实体NativeSmoke PASS。日志deps-removal-*。
-- 修复缓存由整帧复制改短序列化头+Bytes共享，单片补发再复制；RS发送片长度检查不再先生成一遍分片。Pyro全局表锁只查找Arc，每实例锁负责解码/GPU，销毁在表锁外；JNI及GPU回读/上传仍有大拷贝。审计见docs/DATA-PATH.zh-CN.md。
+- 修复缓存由整帧复制改短序列化头+Bytes共享，单片补发再复制；RS发送片长度检查不再先生成一遍分片。Pyro全局表锁只查找Arc，每实例锁负责解码/GPU，销毁在表锁外；JNI及GPU回读/上传仍有大拷贝。审计见本文“数据路径、调度与资源边界”。
 - USB/输入/可靠控制现与媒体/RS/修复共享字节flight/CDG/pacer；MediaAck确认已接受可靠包，Ack(id)只结束消息重试，两者独立。背压拒收不确认，握手未限速时不登记flight。新增可靠子集在途/确认/丢失Stats，统一两处Stats汇总；callback媒体发送同时推进可靠发送避免互相等待。协议v1线布局不变但语义扩展，两端同步，文档已更新。全局可靠有序交付仍有队头阻塞。
 - Android输入按pending_inputs保留3/4条，USB最多28积压/每轮16，为控制保留4槽；wheel同样保留4槽。不代表端点隔离、文件吞吐或真实USB混合负载已验证。持续USB+视频测试只验证最终交付/顺序，组装期限2秒，不能用来证明150ms实时性。
 - 固定四秒动态桌面、HEVC20Mbps/1080p60/CDG开/FEC关/300ms组装、每轮20秒、约60Hz零位移真实JNI输入。两个单变量分别A/B/B/A，所有8轮0过期/0音频欠载或软件丢块。视频容量1队列async-channel渲染1020/1111，tachyonix1052/1132，主机平均核占比0.754/0.757，候选一次262ms长间隔；不支持默认替换。event-listener渲染974/1092，async-event1059/1098，Android平均CPU16.984/17.125秒；原实现首轮392ms、反向60ms，收益不稳定。真实无线/调度波动仍在，不宣称物理延迟、等画质、因果或整体无回归。
@@ -82,7 +241,7 @@
 - 新增 rat-session scheduling.rs：上下行各自共享同一套调度策略；普通和 callback 会话共用有界每轨 FIFO、补发选择与 send_queued_media。视频每轮1片、音频最多8片；每轨补发最多64片，与原始媒体隔次调度。原始队列视频2帧/音频各3帧，总载荷32MiB；同轨保持编码顺序，满时错误，不静默丢依赖帧。
 - submit_packet 收敛认证发送后的 flight登记/错误撤回、pacing债务、缓冲回收与统计；RS校验计入CDG供给字节，避免应用受限误判。CDG关闭时原始片/校验/补发/可靠数据仍共享固定速率；固定速率允许最多4 MTU迟醒追赶，CDG保留100us。修复Windows粗计时器让四片PCM跨58ms、超过40ms组装期限的回归，麦克风Opus/PCM均通过。
 - 音频组装、NACK可行性及发送缓存统一min(协商期限,40ms)，视频仍协商期限；缓存视频32帧/音频各16帧，共享32MiB且不因帧数挤掉其他轨。发送取消保留Bytes共享任务，RAII释放busy/撤回未完成flight，后续tick续传；可能发生新序号同片重试，不承诺网络仅一次。普通与callback接收等待结合公共发送期限，避免队列续传被旧20ms轮询拖慢。
-- 可靠窗口内按控制/输入/USB分类轮转，与媒体交替获得发送机会，发送批次最多4条且受公共pacer。全局可靠ID/有序交付仍保留，因此USB丢失仍可阻塞后续输入交付；可靠USB尚未接入媒体ACK flight/CDG交付反馈，不能称所有流量统一拥塞窗口。Android应用输入/USB生产预算保留原3/4条上限。ACK/恢复/时钟允许抢先但计pacing债务。协议仍v1，线格式未改；详情docs/DATA-PATH.zh-CN.md及协议末节。
+- 可靠窗口内按控制/输入/USB分类轮转，与媒体交替获得发送机会，发送批次最多4条且受公共pacer。全局可靠ID/有序交付仍保留，因此USB丢失仍可阻塞后续输入交付；可靠USB尚未接入媒体ACK flight/CDG交付反馈，不能称所有流量统一拥塞窗口。Android应用输入/USB生产预算保留原3/4条上限。ACK/恢复/时钟允许抢先但计pacing债务。协议仍v1，线格式未改；详情本文“数据路径、调度与资源边界”及协议末节。
 - 最终session86单元、12三运行时协商、5 SDK、2 doctest通过；native35通过，硬件1 ignored；wheel17单元/4主程序/7 CLI通过、9硬件ignored。session/native/wheel指定features严格Clippy通过；Android assembleDebug/lintDebug通过，安装192.168.2.57:37003，NativeSmoke PASS；Windows windows,usbip-win2,wayland Release已构建并实测。实机播放后补修callback补发完成期间队列过期清理误删下一项的竞态，新增回归，最终两端重新构建/安装及NativeSmoke通过；上述播放为该收尾前记录，不冒充收尾后性能测量。日志path-refactor-{session-final,tests,clippy,android,wheel,wheel-tests,smoke}.log。
 - 实机HEVC20Mbps各20秒：LAN首轮865回调/0过期、最大294.897ms、7次>100ms、音频2欠载/0丢；LAN重复963回调/0过期、最大222.388ms、8次>100ms、音频0欠载/0丢。PyroWave300Mbps20秒754 GPU提交/0过期、最大62.479ms、0次>100ms、音频0欠载/0丢。非固定桌面/无线短测，不能证明无回归或等画质；跨端误差首轮402ms，不拿均值证明物理延迟。
 - 模拟每方向40ms±5ms/1%丢包/30Mbps/seed17、HEVC20Mbps/RS8+2/300ms组装：20秒526回调/15过期、最长983.914ms、33次>100ms/超额5013.461ms、音频33欠载/0丢。仍明显不流畅，不把passed=true解释为质量合格。下一步重点仍是大关键帧预算、参考链恢复、可靠独立通道/USB统一flight和受控网络对照；本轮未宣称FEC/CDG已解决丢包观看。
@@ -211,7 +370,7 @@
 
 - Android 输入/麦克风入队通过 Event 主动唤醒会话；先注册监听再排空队列，避免丢失唤醒。输入先于 USB 使用可靠发送预算，仍保留按键/触点生命周期顺序及相邻移动合并。可靠控制仍逐条等待 ACK、固定 80 ms 重试，未改协议窗口。
 - SessionIo::send_media_with_controls 在媒体分片间交付已验证的 Input/Usb；wheel 使用此接口，避免等整帧发送完成才分发设备事件。其他可靠控制构成顺序屏障，不能越过；同步回调必须快速返回。普通 send 保持原行为，线格式未变。
-- wheel 设备工作线程采用 park_timeout(2 ms)，入队和断连 unpark；无工作时仍周期 pump USB。使用 OnceLock 发布线程句柄，不能在 compio 线程同步等待 spawn_blocking 启动。USB/IP 事件化及多请求批量泵送尚未实现。
+- wheel 设备工作线程采用 park_timeout(2 ms)，入队和断连 unpark；无工作时仍周期 pump USB。使用 OnceLock 发布线程句柄，不能在 compio 线程同步等待 blocking 工作任务启动。USB/IP 事件化及多请求批量泵送尚未实现。
 - 主机音频采集/Android native 麦克风软件队列从 8 帧降至 3 帧（当前 20 ms/帧，容量约 60 ms）；Android 播放软件队列从 16 帧降至 3 帧，AudioTrack 请求缓冲从至少 100 ms 降为至少 40 ms（仍服从平台 minimum），申请 PERFORMANCE_MODE_LOW_LATENCY。容量不等于实测延迟；尚未拆分音视频线程/发送队列、实现帧龄淘汰与播放积压统计，未缩短 20 ms 分帧。
 - 验证：session 最终 58 单元通过，前一轮 12 协商/5 SDK/2 doctest 通过；native 32 单元、wheel 14 单元/4 CLI 通过（9 硬件测试 ignored）。Android assembleDebug/lintDebug 通过、同步 APK 已安装，实体平板 NativeSmoke PASS。本轮 native/session/wheel 严格 Clippy 通过；Release（windows,usbip-win2）已部署，24800 监听确认，用户配置未改；启动探测仍报告 USB forwarding unavailable，驱动/客户端实际可用性待排查，未据此宣称 USB 实机可用。尚无输入落点/USB 按键震动/音频连续播放的本轮延迟对照，不宣称性能提升百分比。
 ## 当前 CDG 稳定性调整（2026-12-13，覆盖下方历史参数）
@@ -256,7 +415,7 @@
 - 协议开发期版本仍 1，两端同步更新。临时随机凭据与 24810 主机已清理，原 wheel.toml 未改；最终 Release 原主机 PID 45508，日志 android/build/cdg-deployed-wheel.err.log，平板已回 MainActivity；该 PID/IP 为当次快照。采样/协议细节见 docs/PROTOCOL.zh-CN.md 的 CDG 与时钟采样。
 ## 状态阅读顺序
 
-先看下方“当前进度与待续”和“待验证与待实现”，再看各模块约束及历史验证记录。历史中的“本轮”“整理时”、进程号、IP 和运行状态仅代表当时快照；不得据此覆盖当前代码或把待验证写成未实现。每次交接直接更新当前摘要，历史记录保留时间与适用范围。
+先看文首最新摘要及 本文“项目结构与职责”，再看各模块约束；下方“当前进度与待续”和“待验证与待实现”保留为对应日期的历史快照。历史中的“本轮”“整理时”、进程号、IP 和运行状态仅代表当时快照；不得据此覆盖当前代码或把待验证写成未实现。每次交接直接更新当前摘要，历史记录保留时间与适用范围。
 
 | 功能 | 当前实现 | 验证边界 |
 | --- | --- | --- |
@@ -792,7 +951,7 @@ cargo run -p hamster-wheel
 
 具体编解码、安全和运行时实现，只依赖 rat-core，不依赖 rat-session。按 feature 开启实现，默认 std 不选择运行时/编解码器。安全实现当前固定 ChaCha20-Poly1305；不得恢复明文。PacketCipher.seal 使用调用者预留认证标签后缀的切片。
 
-IO 适配器为本地新类型，公开 .0 和 From<原socket>；必须遵守自有缓冲错误返回契约，禁止额外队列/锁/数据拷贝。tests/io.rs、ffmpeg.rs、emberwave.rs 分别验证实际适配器和编解码器。FFmpeg 环境沿用 根 AGENTS.md；不得把软件回退测试描述为硬件验证。
+IO 适配器为本地新类型，均提供 From<原socket>；async-net/tokio 公开 .0 并直接接收至调用者缓冲。CompioUdpSocket 使用 Deref，保留挂起接收与 64 KiB 中转缓冲以跨取消接续，随后复制有效载荷；该适配器限所属执行器线程。必须遵守自有缓冲错误返回契约，不新增应用消息队列或无依据的复制。tests/io.rs、ffmpeg.rs、emberwave.rs 分别验证实际适配器和编解码器。FFmpeg 环境沿用 根 AGENTS.md；不得把软件回退测试描述为硬件验证。
 
 本次拆分的完整验证记录见工作区本文件的“rat 分层完成”；历史测试不自动覆盖后续代码修改。
 
@@ -835,7 +994,7 @@ config 新增 PyroWaveAcceleration::{Auto, HardwareOnly, Software}（默认 Auto
 
 保持同端口并发同步回调、Listener 独占接收、短暂 RefCell 发送状态借用及不跨 await 持有借用。复用收发缓冲、接收 Future 和扫描容器。旧独占 Transport 保留 Send。不得新增应用消息队列掩盖生命周期问题。可靠控制重传队列和媒体重组仍保留。
 
-源码使用英文；协议文档 ../../docs/PROTOCOL.zh-CN.md 只描述线上阶段及布局，不加实现说明。API 文档仍集中在 ../../docs。单元测试16项；tests/negotiation.rs 覆盖三个运行时和同步回调并发/取消恢复。
+源码使用英文；协议文档 docs/PROTOCOL.zh-CN.md 只描述线上阶段、布局与约束，API 以源码 Rust 文档为准，结构/数据路径说明位于 docs。tests/negotiation.rs 覆盖三个运行时和同步回调并发/取消恢复；测试数量以最近实际执行为准。
 
 HostBackend 接口位于 core；HostRuntime 的会话生命周期、权限检查和清理位于本 crate 的 backend.rs。
 

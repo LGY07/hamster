@@ -286,7 +286,7 @@ class HamsterViewModel(application: Application) : AndroidViewModel(application)
     }
     private fun connect(settings: ConnectionSettings, name: String, key: String) {
         if (!Regex("[0-9a-fA-F]{64}").matches(key.trim())) { showError("请输入主机的 64 位十六进制共享密钥"); return }
-        if (settings.endpoint.isBlank()) { showError("请选择主机或输入 IP:端口"); return }
+        if (settings.endpoint.isBlank()) { showError("请选择主机或输入域名或 IP:端口"); return }
         disconnect()
         if (settings.microphone && androidx.core.content.ContextCompat.checkSelfPermission(
                 getApplication(), android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {

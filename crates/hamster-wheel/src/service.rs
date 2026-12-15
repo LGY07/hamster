@@ -4,7 +4,8 @@ use crate::Error;
 use crate::Result;
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[path = "service/linux.rs"]
 mod linux;
 #[cfg(all(target_os = "windows", feature = "windows"))]

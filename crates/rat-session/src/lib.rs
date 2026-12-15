@@ -33,11 +33,14 @@
 //! # Session operation
 //!
 //! Drive `Session::poll` regularly (typically at intervals no longer than 20 ms) to process
-//! incoming data, acknowledgements, retransmissions, and heartbeats. `send_video` accepts raw
+//! incoming data, acknowledgements, retransmissions, and heartbeats. USB has its own
+//! reliable sequence/ACK/reorder space; control and input share another. Both share
+//! media flight accounting, congestion control and pacing. Cross-channel ordering is
+//! unspecified; a reliable delivery timeout still fails the whole session. `send_video` accepts raw
 //! RGB24 frames and `send_audio` accepts interleaved S16LE samples. These calls encode
 //! synchronously before asynchronous network transmission. `decode_video` returns RGB24 and
 //! `decode_audio` returns interleaved PCM. `pending_controls` reports unacknowledged reliable
-//! control messages so producers can apply backpressure while continuing to poll for ACKs.
+//! messages across both reliable channels so producers can apply backpressure while continuing to poll for ACKs.
 //!
 //! [`session::CallbackListener`] is the multi-session host API. It owns and continuously drives a
 //! shared UDP listener and reports complete, validated events through a synchronous callback.
