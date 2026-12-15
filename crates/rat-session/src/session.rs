@@ -402,12 +402,12 @@ impl<V: VideoCodecBackend, A: AudioCodecBackend, S: Security, U: UdpSocket> Sess
     pub fn stats(&self) -> Stats {
         self.io.stats()
     }
-    /// Enable the CDG UDP pacing adaptation. Continue polling while media is sent.
+    /// Enable the GCC UDP pacing adaptation. Continue polling while media is sent.
     pub fn stream_config(&self) -> transport::StreamConfig {
         self.io.stream_config()
     }
-    pub fn enable_cdg(&mut self, config: crate::congestion::CdgConfig) -> Result<()> {
-        self.io.enable_cdg(config)
+    pub fn enable_gcc(&mut self, config: crate::congestion::GccConfig) -> Result<()> {
+        self.io.enable_gcc(config)
     }
     /// Local origin for capture timestamps carried in MediaPacket::timestamp_us.
     pub fn clock_origin(&self) -> Instant {
@@ -693,8 +693,8 @@ impl<S: Security, U: UdpSocket> SessionIo<S, U> {
         self.transport.stream_config()
     }
     /// Explicitly opt in; the negotiated bitrate remains the application ceiling.
-    pub fn enable_cdg(&mut self, config: crate::congestion::CdgConfig) -> Result<()> {
-        self.transport.enable_cdg(config)
+    pub fn enable_gcc(&mut self, config: crate::congestion::GccConfig) -> Result<()> {
+        self.transport.enable_gcc(config)
     }
     pub fn clock_origin(&self) -> Instant {
         self.transport.clock_origin()

@@ -2,6 +2,50 @@ use super::*;
 use crate::codec::{RawVideoFrame, VideoEncoder};
 use crate::protocol::{MediaPacket, Track};
 
+#[cfg(feature = "tracing")]
+struct EncodeTiming {
+    since: std::time::Instant,
+    frames: u32,
+    totals: [std::time::Duration; 5],
+    maxima: [std::time::Duration; 5],
+}
+
+#[cfg(feature = "tracing")]
+impl EncodeTiming {
+    fn new() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+            frames: 0,
+            totals: [std::time::Duration::ZERO; 5],
+            maxima: [std::time::Duration::ZERO; 5],
+        }
+    }
+
+    fn record(&mut self, marks: [std::time::Instant; 6], name: &str, format: &VideoFormat) {
+        self.frames += 1;
+        for (index, pair) in marks.windows(2).enumerate() {
+            let elapsed = pair[1] - pair[0];
+            self.totals[index] += elapsed;
+            self.maxima[index] = self.maxima[index].max(elapsed);
+        }
+        if self.since.elapsed() >= std::time::Duration::from_secs(2) {
+            let mean = self
+                .totals
+                .map(|v| v.as_secs_f64() * 1000.0 / f64::from(self.frames));
+            let max = self.maxima.map(|v| v.as_secs_f64() * 1000.0);
+            tracing::info!(
+                encoder = name, width = format.width, height = format.height,
+                frames = self.frames,
+                copy_ms = mean[0], convert_ms = mean[1], upload_ms = mean[2],
+                submit_ms = mean[3], receive_ms = mean[4],
+                stage_max_ms = ?max,
+                "video encoder stage timing"
+            );
+            *self = Self::new();
+        }
+    }
+}
+
 pub struct FfmpegEncoder<C: FfmpegVideoCodec> {
     format: VideoFormat,
     encoder: av::encoder::video::Encoder,
@@ -12,6 +56,8 @@ pub struct FfmpegEncoder<C: FfmpegVideoCodec> {
     force_keyframe: bool,
     drained: bool,
     codec: PhantomData<C>,
+    #[cfg(feature = "tracing")]
+    timing: EncodeTiming,
 }
 impl<C: FfmpegVideoCodec> FfmpegEncoder<C> {
     pub fn new(format: VideoFormat, policy: FfmpegAcceleration) -> Result<Self> {
@@ -152,6 +198,8 @@ impl<C: FfmpegVideoCodec> FfmpegEncoder<C> {
             force_keyframe: true,
             drained: false,
             codec: PhantomData,
+            #[cfg(feature = "tracing")]
+            timing: EncodeTiming::new(),
         })
     }
     fn open(
@@ -159,6 +207,30 @@ impl<C: FfmpegVideoCodec> FfmpegEncoder<C> {
         name: &str,
         hardware: bool,
         bind: &impl Fn(&mut av::encoder::video::Video, &str) -> Result<bool>,
+    ) -> Result<av::encoder::video::Encoder> {
+        if name == "hevc_qsv" {
+            match Self::open_configured(format, name, hardware, bind, true) {
+                Ok(encoder) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::info!("QSV dedicated low-power HEVC encoding enabled");
+                    return Ok(encoder);
+                }
+                Err(error) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!(%error, "QSV low-power encoder unavailable; using driver default mode");
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = error;
+                }
+            }
+        }
+        Self::open_configured(format, name, hardware, bind, false)
+    }
+    fn open_configured(
+        format: &VideoFormat,
+        name: &str,
+        hardware: bool,
+        bind: &impl Fn(&mut av::encoder::video::Video, &str) -> Result<bool>,
+        low_power: bool,
     ) -> Result<av::encoder::video::Encoder> {
         let codec = av::encoder::find_by_name(name)
             .ok_or_else(|| Error::Unsupported("encoder not built into FFmpeg".into()))?;
@@ -206,6 +278,22 @@ impl<C: FfmpegVideoCodec> FfmpegEncoder<C> {
             options.set("delay", "0");
             options.set("forced-idr", "1");
         } else if name.ends_with("qsv") {
+            // QSV otherwise allows large keyframe bursts that block paced delivery.
+            // Leave VBV sizing to the driver: small buffers can break runtime resets.
+            options.set("low_delay_brc", "1");
+            if low_power {
+                // Prefer the dedicated HEVC mode; synthetic tests show lower submission cost.
+                // External BRC is needed for the driver to honor the frame-size hint.
+                options.set("low_power", "1");
+                options.set("extbrc", "1");
+                options.set(
+                    "max_frame_size",
+                    &(format.bitrate_kbps as usize * 1000 / format.fps as usize / 8 * 2)
+                        .max(1)
+                        .to_string(),
+                );
+            }
+
             options.set("preset", "veryfast");
             options.set("async_depth", "1");
         } else if name.ends_with("amf") {
@@ -288,6 +376,8 @@ impl<C: FfmpegVideoCodec> VideoEncoder for FfmpegEncoder<C> {
             return Err(Error::Config("RGB24 frame size mismatch".into()));
         }
         let pts = timestamp(frame.timestamp_us)?;
+        #[cfg(feature = "tracing")]
+        let mut marks = [std::time::Instant::now(); 6];
         writable(&mut self.rgb)?;
         let stride = self.rgb.stride(0);
         for (source, target) in frame
@@ -297,7 +387,15 @@ impl<C: FfmpegVideoCodec> VideoEncoder for FfmpegEncoder<C> {
         {
             target[..source.len()].copy_from_slice(source);
         }
+        #[cfg(feature = "tracing")]
+        {
+            marks[1] = std::time::Instant::now();
+        }
         convert(&self.rgb, &mut self.yuv)?;
+        #[cfg(feature = "tracing")]
+        {
+            marks[2] = std::time::Instant::now();
+        }
         self.yuv.set_pts(Some(pts));
         self.yuv.set_kind(if self.force_keyframe {
             av::picture::Type::I
@@ -305,11 +403,25 @@ impl<C: FfmpegVideoCodec> VideoEncoder for FfmpegEncoder<C> {
             av::picture::Type::None
         });
         let hardware_frame = hardware::upload_if_needed(&mut self.encoder, &self.yuv)?;
+        #[cfg(feature = "tracing")]
+        {
+            marks[3] = std::time::Instant::now();
+        }
         self.encoder
             .send_frame(hardware_frame.as_ref().unwrap_or(&self.yuv))
             .map_err(backend_error)?;
         self.force_keyframe = false;
-        self.receive()
+        #[cfg(feature = "tracing")]
+        {
+            marks[4] = std::time::Instant::now();
+        }
+        let packets = self.receive()?;
+        #[cfg(feature = "tracing")]
+        {
+            marks[5] = std::time::Instant::now();
+            self.timing.record(marks, &self.name, &self.format);
+        }
+        Ok(packets)
     }
     fn request_keyframe(&mut self) -> Result<()> {
         self.force_keyframe = true;

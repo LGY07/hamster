@@ -82,7 +82,7 @@ val nativeTasks = nativeAbis.map { abi ->
         description = "Build hamster JNI for $abi"
         val workspace = rootProject.projectDir.parentFile
         workingDir(workspace)
-        listOf("rat-core", "rat-session", "rat-backend").forEach { name ->
+        listOf("rat-core", "rat-gcc", "rat-session", "rat-backend").forEach { name ->
             inputs.files(fileTree(workspace.resolve("crates/$name")) { exclude("target/**") })
         }
         inputs.files(fileTree(workspace.resolve("crates/hamster-input")) { exclude("target/**") })

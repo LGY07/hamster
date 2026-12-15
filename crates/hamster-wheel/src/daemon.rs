@@ -6,8 +6,6 @@ use crate::{
 use async_channel::{Receiver, Sender};
 use futures_lite::future;
 use hamster_device::{DeviceBackend, DeviceRuntime};
-use rat_backend::codec::Av1;
-use rat_backend::codec::Hevc;
 use rat_backend::codec::{OpusBackend, PcmS16Backend};
 use rat_backend::io::CompioUdpSocket;
 use rat_backend::security::Psk;
@@ -65,10 +63,9 @@ pub async fn run_with_shutdown(config: Config, stop: Receiver<()>) -> Result<()>
                 );
             }
             hamster_capture::windows::desktop::log_context();
-            let gpu = backend::windows::select_capture_gpu()?;
             serve(
                 config,
-                move |_| backend::windows::WindowsBackend::new(gpu.clone()),
+                move |_| backend::windows::WindowsBackend::new(),
                 stop,
             )
             .await
@@ -147,13 +144,7 @@ async fn accept<B: PlatformBackend + 'static>(
         },
     };
     let listener = HostBuilder::new(host)
-        .video(Backends(
-            Backends(
-                backend.video_backend::<Hevc>(),
-                backend.video_backend::<Av1>(),
-            ),
-            backend.pyro_backend().await?,
-        ))
+        .video(backend.video_codecs().await?)
         .audio(Backends(OpusBackend, PcmS16Backend))
         .tokens(tokens)?
         .input_capabilities(backend.capabilities())
@@ -386,6 +377,8 @@ async fn drive<
     let media_keyframe = keyframe.clone();
     // Capture and encode overlap. Only unencoded frames may be replaced when overloaded.
     let (frame_tx, frame_rx) = async_channel::bounded(1);
+    let replaced_frames = Arc::new(AtomicU64::new(0));
+    let capture_replaced_frames = replaced_frames.clone();
     let capture_format = format.clone();
     let frames = async move {
         let period = Duration::from_secs_f64(1.0 / f64::from(capture_format.fps));
@@ -396,9 +389,13 @@ async fn drive<
             let pixels = capture.capture(&capture_format).await?;
             let elapsed = started.elapsed();
             let timestamp_us = started.duration_since(capture_origin).as_micros() as u64;
-            frame_tx
+            if frame_tx
                 .force_send((timestamp_us, pixels, elapsed, Instant::now()))
-                .map_err(|_| Error::Backend("raw video channel closed".into()))?;
+                .map_err(|_| Error::Backend("raw video channel closed".into()))?
+                .is_some()
+            {
+                capture_replaced_frames.fetch_add(1, Ordering::Relaxed);
+            }
             next_frame += period;
             if next_frame < Instant::now() {
                 next_frame = Instant::now();
@@ -415,12 +412,19 @@ async fn drive<
         let mut report_frames = 0_u32;
         let mut capture_total = Duration::ZERO;
         let mut encode_total = Duration::ZERO;
+        let mut encode_dispatch_total = Duration::ZERO;
+        let mut encode_work_total = Duration::ZERO;
         let mut capture_max = Duration::ZERO;
         let mut encode_max = Duration::ZERO;
         let mut raw_wait_total = Duration::ZERO;
+        let mut throttle_total = Duration::ZERO;
+        let mut packet_queue_wait_total = Duration::ZERO;
+        let mut encoded_bytes_total = 0_usize;
+        let mut encoded_bytes_max = 0_usize;
         loop {
             // Wait before taking a raw frame, so capture can replace stale work.
             // This also bounds production for encoders without runtime rate control.
+            let throttle_wait = next_encode.saturating_duration_since(Instant::now());
             compio::time::sleep_until(next_encode).await;
             let target_kbps = encode_budget.load(Ordering::Relaxed) as u32;
             let update_bitrate = target_kbps.abs_diff(applied_bitrate)
@@ -433,23 +437,26 @@ async fn drive<
             raw_wait_total += captured_at.elapsed();
             let encode_started = Instant::now();
             let requested = media_keyframe.clone();
-            let (returned, packets) = crate::worker_task(move || {
-                let packets = (|| {
-                    if update_bitrate {
-                        codecs.video_encoder()?.set_bitrate(target_kbps)?;
-                    }
-                    if requested.swap(false, Ordering::AcqRel) {
-                        codecs.video_encoder()?.request_keyframe()?;
-                    }
-                    codecs.encode_video(RawVideoFrame {
-                        timestamp_us,
-                        rgb24: &pixels,
-                    })
-                })();
-                (codecs, packets)
-            })
-            .await
-            .map_err(|_| Error::Backend("encoder worker failed".into()))?;
+            let (returned, packets, dispatch_elapsed, work_elapsed) =
+                crate::worker_task(move || {
+                    let dispatch_elapsed = encode_started.elapsed();
+                    let work_started = Instant::now();
+                    let packets = (|| {
+                        if update_bitrate {
+                            codecs.video_encoder()?.set_bitrate(target_kbps)?;
+                        }
+                        if requested.swap(false, Ordering::AcqRel) {
+                            codecs.video_encoder()?.request_keyframe()?;
+                        }
+                        codecs.encode_video(RawVideoFrame {
+                            timestamp_us,
+                            rgb24: &pixels,
+                        })
+                    })();
+                    (codecs, packets, dispatch_elapsed, work_started.elapsed())
+                })
+                .await
+                .map_err(|_| Error::Backend("encoder worker failed".into()))?;
             codecs = returned;
             if update_bitrate {
                 applied_bitrate = target_kbps;
@@ -457,6 +464,8 @@ async fn drive<
             }
             let packets = packets?;
             let encoded_bytes: usize = packets.iter().map(|packet| packet.data.len()).sum();
+            encoded_bytes_total += encoded_bytes;
+            encoded_bytes_max = encoded_bytes_max.max(encoded_bytes);
             next_encode = encode_started
                 + Duration::from_secs_f64(
                     encoded_bytes as f64 * 8.0 / (f64::from(target_kbps) * 1000.0),
@@ -465,31 +474,56 @@ async fn drive<
             report_frames += 1;
             capture_total += capture_elapsed;
             encode_total += encode_elapsed;
+            encode_dispatch_total += dispatch_elapsed;
+            encode_work_total += work_elapsed;
+            throttle_total += throttle_wait;
             capture_max = capture_max.max(capture_elapsed);
             encode_max = encode_max.max(encode_elapsed);
             if report_started.elapsed() >= Duration::from_secs(2) {
-                tracing::debug!(
+                tracing::info!(
                     frames = report_frames,
+                    fps = f64::from(report_frames) / report_started.elapsed().as_secs_f64(),
                     capture_ms = capture_total.as_secs_f64() * 1000.0 / f64::from(report_frames),
+                    encode_worker_queue_ms =
+                        encode_dispatch_total.as_secs_f64() * 1000.0 / f64::from(report_frames),
+                    encode_work_ms =
+                        encode_work_total.as_secs_f64() * 1000.0 / f64::from(report_frames),
                     encode_ms = encode_total.as_secs_f64() * 1000.0 / f64::from(report_frames),
                     capture_max_ms = capture_max.as_secs_f64() * 1000.0,
                     encode_max_ms = encode_max.as_secs_f64() * 1000.0,
                     queued_batches = packet_tx.len(),
                     raw_wait_ms = raw_wait_total.as_secs_f64() * 1000.0 / f64::from(report_frames),
-                    "video pipeline timing"
+                    encode_throttle_ms =
+                        throttle_total.as_secs_f64() * 1000.0 / f64::from(report_frames),
+                    packet_queue_block_ms =
+                        packet_queue_wait_total.as_secs_f64() * 1000.0 / f64::from(report_frames),
+                    encoded_kib_per_frame =
+                        encoded_bytes_total as f64 / 1024.0 / f64::from(report_frames),
+                    largest_frame_kib = encoded_bytes_max as f64 / 1024.0,
+                    target_kbps,
+                    replaced_raw_frames = replaced_frames.swap(0, Ordering::Relaxed),
+                    "video capture and encode timing"
                 );
                 report_started = Instant::now();
                 report_frames = 0;
                 capture_total = Duration::ZERO;
                 encode_total = Duration::ZERO;
+                encode_dispatch_total = Duration::ZERO;
+                encode_work_total = Duration::ZERO;
                 capture_max = Duration::ZERO;
                 encode_max = Duration::ZERO;
                 raw_wait_total = Duration::ZERO;
+                throttle_total = Duration::ZERO;
+                packet_queue_wait_total = Duration::ZERO;
+                encoded_bytes_total = 0;
+                encoded_bytes_max = 0;
             }
+            let packet_queue_started = Instant::now();
             packet_tx
                 .send(packets)
                 .await
                 .map_err(|_| Error::Backend("media channel closed".into()))?;
+            packet_queue_wait_total += packet_queue_started.elapsed();
         }
         #[allow(unreachable_code)]
         Ok::<(), Error>(())
@@ -500,6 +534,8 @@ async fn drive<
         let mut send_total = Duration::ZERO;
         let mut send_max = Duration::ZERO;
         let mut largest_frame = 0_usize;
+        let mut pre_send_age_total = 0_u128;
+        let mut pre_send_age_max = 0_u128;
         enum Tick {
             Message(Result<Option<Message>>),
             Usb(std::result::Result<UsbMessage, async_channel::RecvError>),
@@ -507,11 +543,11 @@ async fn drive<
         }
         loop {
             {
-                let cdg = io.stats().cdg;
-                let wire_rate = cdg.map_or(u64::from(format.bitrate_kbps) * 1000, |c| {
+                let gcc = io.stats().gcc;
+                let wire_rate = gcc.map_or(u64::from(format.bitrate_kbps) * 1000, |c| {
                     c.target_bitrate_bps
                 });
-                let reserve = if cdg.is_some() {
+                let reserve = if gcc.is_some() {
                     (wire_rate / 10).min(2_000_000)
                 } else {
                     0
@@ -555,6 +591,10 @@ async fn drive<
                     {
                         let video = packet.track == rat_core::protocol::Track::Video;
                         let bytes = packet.data.len();
+                        let pre_send_age_us = capture_origin
+                            .elapsed()
+                            .as_micros()
+                            .saturating_sub(u128::from(packet.timestamp_us));
                         let started = Instant::now();
                         io.send_media_scheduled(
                             packet,
@@ -602,17 +642,21 @@ async fn drive<
                         .await?;
                         if video {
                             sent_frames += 1;
+                            pre_send_age_total += pre_send_age_us;
+                            pre_send_age_max = pre_send_age_max.max(pre_send_age_us);
                             send_total += started.elapsed();
                             send_max = send_max.max(started.elapsed());
                             largest_frame = largest_frame.max(bytes);
                             if send_report.elapsed() >= Duration::from_secs(2) {
-                                tracing::debug!(
+                                tracing::info!(
                                     frames = sent_frames,
+                                    capture_to_send_start_ms = pre_send_age_total as f64 / f64::from(sent_frames) / 1000.0,
+                                    capture_to_send_start_max_ms = pre_send_age_max as f64 / 1000.0,
                                     send_ms =
                                         send_total.as_secs_f64() * 1000.0 / f64::from(sent_frames),
                                     send_max_ms = send_max.as_secs_f64() * 1000.0,
                                     largest_frame,
-                                    cdg = ?io.stats().cdg,
+                                    gcc = ?io.stats().gcc,
                                     in_flight = io.stats().media_in_flight_bytes,
                                     acked = io.stats().acknowledged_media_datagrams,
                                     lost = io.stats().lost_media_datagrams,
@@ -624,6 +668,8 @@ async fn drive<
                                 send_total = Duration::ZERO;
                                 send_max = Duration::ZERO;
                                 largest_frame = 0;
+                                pre_send_age_total = 0;
+                                pre_send_age_max = 0;
                             }
                         }
                     }

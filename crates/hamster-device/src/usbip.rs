@@ -3,6 +3,7 @@ use std::io;
 mod bridge;
 #[allow(unsafe_code)]
 mod installer;
+mod keyboard;
 pub use installer::install as install_driver;
 #[cfg(target_os = "linux")]
 mod linux;

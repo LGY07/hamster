@@ -131,18 +131,119 @@ fn check_size(size: usize) -> Result<()> {
     }
     Ok(())
 }
-// The scaler stays local: its wrapper is !Send; codec objects remain Send without unsafe impls.
+// Scalers are !Send. Keep a bounded cache on each blocking worker rather than
+// rebuilding filter tables every frame or making codec objects thread-affine.
+std::thread_local! {
+    static SCALERS: std::cell::RefCell<Vec<av::software::scaling::Context>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn convert(source: &av::frame::Video, target: &mut av::frame::Video) -> Result<()> {
     writable(target)?;
-    av::software::scaling::Context::get(
-        source.format(),
-        source.width(),
-        source.height(),
-        target.format(),
-        target.width(),
-        target.height(),
-        av::software::scaling::Flags::BILINEAR,
-    )
-    .and_then(|mut scaler| scaler.run(source, target))
-    .map_err(backend_error)
+    SCALERS.with_borrow_mut(|scalers| {
+        let matching = scalers.iter().position(|scaler| {
+            let input = scaler.input();
+            let output = scaler.output();
+            input.format == source.format()
+                && input.width == source.width()
+                && input.height == source.height()
+                && output.format == target.format()
+                && output.width == target.width()
+                && output.height == target.height()
+        });
+        let mut scaler = if let Some(index) = matching {
+            scalers.remove(index)
+        } else {
+            av::software::scaling::Context::get(
+                source.format(),
+                source.width(),
+                source.height(),
+                target.format(),
+                target.width(),
+                target.height(),
+                av::software::scaling::Flags::BILINEAR,
+            )
+            .map_err(backend_error)?
+        };
+        let result = scaler.run(source, target).map_err(backend_error);
+        if result.is_ok() {
+            if scalers.len() == 8 {
+                scalers.remove(0);
+            }
+            scalers.push(scaler);
+        }
+        result
+    })
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "CPU-only conversion benchmark; no desktop capture"]
+    fn device_size_conversion_paths() {
+        let mut rgb = image(av::format::Pixel::RGB24, 2944, 1840).unwrap();
+        for (i, byte) in rgb.data_mut(0).iter_mut().enumerate() {
+            *byte = i.wrapping_mul(37) as u8;
+        }
+        let mut planar = image(av::format::Pixel::YUV420P, 2944, 1840).unwrap();
+        let mut nv12 = image(av::format::Pixel::NV12, 2944, 1840).unwrap();
+        for direct in [true, false, false, true] {
+            let started = std::time::Instant::now();
+            for _ in 0..60 {
+                if direct {
+                    convert(&rgb, &mut nv12).unwrap();
+                } else {
+                    convert(&rgb, &mut planar).unwrap();
+                    convert(&planar, &mut nv12).unwrap();
+                }
+            }
+            eprintln!(
+                "CONVERSION direct={direct} mean_ms={:.3}",
+                started.elapsed().as_secs_f64() * 1000.0 / 60.0
+            );
+        }
+    }
+    #[test]
+    fn cached_conversion_matches_fresh_scaler_across_formats_and_eviction() {
+        for index in (0..12).chain(0..12).chain(std::iter::repeat_n(3, 3)) {
+            let width = 64 + index * 2;
+            let mut source = image(av::format::Pixel::RGB24, width, 48).unwrap();
+            for (i, byte) in source.data_mut(0).iter_mut().enumerate() {
+                *byte = (i.wrapping_mul(37).wrapping_add(index as usize)) as u8;
+            }
+            for pixel in [av::format::Pixel::NV12, av::format::Pixel::YUV420P] {
+                let mut cached = image(pixel, width, 48).unwrap();
+                let mut fresh = image(pixel, width, 48).unwrap();
+                convert(&source, &mut cached).unwrap();
+                av::software::scaling::Context::get(
+                    source.format(),
+                    width,
+                    48,
+                    pixel,
+                    width,
+                    48,
+                    av::software::scaling::Flags::BILINEAR,
+                )
+                .unwrap()
+                .run(&source, &mut fresh)
+                .unwrap();
+                for plane in 0..fresh.planes() {
+                    for row in 0..fresh.plane_height(plane) as usize {
+                        let bytes = fresh.plane_width(plane) as usize
+                            * if pixel == av::format::Pixel::NV12 && plane == 1 {
+                                2
+                            } else {
+                                1
+                            };
+                        assert_eq!(
+                            &cached.data(plane)[row * cached.stride(plane)..][..bytes],
+                            &fresh.data(plane)[row * fresh.stride(plane)..][..bytes],
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

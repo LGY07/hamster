@@ -25,7 +25,7 @@
 //!
 //! Use SessionBuilder::transport_config with protocol::TransportConfig to choose downlink
 //! (host video/system audio) and uplink (controller microphone) independently. Each direction
-//! selects Off/CDG, Off/RS FEC and a receiver assembly deadline. The host advertises and
+//! selects Off/GCC, Off/RS FEC and a receiver assembly deadline. The host advertises and
 //! validates TransportCapabilities; Ready confirms the exact selection. FEC defaults off.
 //! HostBuilder::transport_capabilities can restrict algorithms and RS shard limits.
 //! The effective policy is available through negotiated().transport; no host file is changed.

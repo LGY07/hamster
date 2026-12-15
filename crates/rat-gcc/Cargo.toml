@@ -1,0 +1,14 @@
+[package]
+name = "rat-gcc"
+version = "0.1.0"
+edition.workspace = true
+license = "BSD-3-Clause"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Rust port of WebRTC Google congestion control"
+readme = "README.md"
+
+[dependencies]
+libm = { version = "0.2", default-features = false }
+

@@ -236,6 +236,7 @@ impl Output {
         // this request or remote/local input subsequently wakes the displays.
         // Remember attempted power-off too: a timeout does not prove it failed.
         self.monitor_power_requested = off;
+        tracing::info!(off, "requesting privacy monitor power change");
         let mut result = 0;
         // SAFETY: Our window is owned by this thread and uses DefWindowProc.
         // No broadcast to third-party applications or repeated forced power-off.
@@ -250,6 +251,11 @@ impl Output {
                 &mut result,
             )
         };
+        tracing::info!(
+            off,
+            delivered = delivered != 0,
+            "privacy monitor power request returned; physical power state unverified"
+        );
         if delivered == 0 {
             tracing::warn!(off, error = %std::io::Error::last_os_error(), "monitor power request failed; privacy overlay remains authoritative");
         }
@@ -284,6 +290,11 @@ impl Output {
                 self.monitor_power(wanted.black_screen);
             }
             self.initial_privacy.get_or_insert(wanted);
+            tracing::info!(
+                black_screen = wanted.black_screen,
+                mute = wanted.mute_local_audio,
+                "privacy state applied"
+            );
             Ok(applied)
         })();
         if result.is_err() {
@@ -326,6 +337,7 @@ impl Drop for Output {
 }
 
 fn lock_workstation() -> Result<()> {
+    tracing::info!("requesting privacy session lock during output cleanup");
     // SAFETY: Requests locking the calling process's interactive session.
     if unsafe { LockWorkStation() } == 0 {
         return Err(os_error());

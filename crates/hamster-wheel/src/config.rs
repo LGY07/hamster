@@ -218,7 +218,7 @@ mod tests {
             "[stream]",
             "[stream]\nreassembly_timeout_ms = 500",
             "[stream.video]\ncodec = 'hevc'",
-            "[stream.transport_capabilities]\ncdg = false\nrs = false\nmax_data_shards = 32\nmax_parity_shards = 8",
+            "[stream.transport_capabilities]\ngcc = false\nrs = false\nmax_data_shards = 32\nmax_parity_shards = 8",
         ] {
             assert!(Config::parse(&format!("{}\n{}", text.as_str(), line)).is_err());
         }

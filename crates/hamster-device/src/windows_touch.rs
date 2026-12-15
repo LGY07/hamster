@@ -42,7 +42,10 @@ impl Touch {
         })
     }
     pub fn apply(&mut self, device: DeviceId, changes: &[TouchContact]) -> Result<()> {
-        let (next, updates) = self.state.plan(device, changes)?;
+        let (next, updates) = self.state.plan_after_reset(device, changes)?;
+        if updates.is_empty() {
+            return Ok(());
+        }
         let frame = complete_frame(&self.state, updates);
         self.inject(&frame)?;
         self.state = next;

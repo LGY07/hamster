@@ -2,7 +2,13 @@
 use crate::{Error, Result, VideoCapture};
 use rat_backend::windows_gpu::WindowsGpu;
 use rat_core::protocol::VideoFormat;
-use std::ptr;
+use std::{
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use windows_sys::Win32::{
     Graphics::Gdi::*,
     UI::{HiDpi::*, WindowsAndMessaging::*},
@@ -17,13 +23,24 @@ type CaptureRequest = (VideoFormat, async_channel::Sender<Result<Vec<u8>>>);
 #[derive(Default)]
 pub struct WindowsCapture {
     gpu: Option<WindowsGpu>,
+    generation: Option<Arc<AtomicU64>>,
     requests: Option<async_channel::Sender<CaptureRequest>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl WindowsCapture {
+    /// Follow Windows output routing; generation changes invalidate dependent encoders.
+    pub fn dynamic(generation: Arc<AtomicU64>) -> Self {
+        Self {
+            gpu: None,
+            generation: Some(generation),
+            requests: None,
+            worker: None,
+        }
+    }
     pub fn new(gpu: Option<WindowsGpu>) -> Self {
         Self {
             gpu,
+            generation: None,
             requests: None,
             worker: None,
         }
@@ -35,7 +52,8 @@ impl VideoCapture for WindowsCapture {
             return Ok(());
         }
         let (tx, rx) = async_channel::bounded::<CaptureRequest>(1);
-        let gpu = self.gpu.clone();
+        let mut gpu = self.gpu.clone();
+        let generation = self.generation.clone();
         self.worker = Some(
             std::thread::Builder::new()
                 .name("wheel-desktop".into())
@@ -45,6 +63,9 @@ impl VideoCapture for WindowsCapture {
                     let original = self::desktop::current_thread();
                     let mut binding: Option<self::desktop::Desktop> = None;
                     let mut report = std::time::Instant::now() - std::time::Duration::from_secs(2);
+                    let mut topology: Option<gpu::Topology> = None;
+                    let mut next_topology = std::time::Instant::now();
+                    let mut topology_ready = generation.is_none();
                     while let Ok((format, reply)) = rx.recv_blocking() {
                         let result = (|| {
                             let next = self::desktop::Desktop::input()?;
@@ -53,7 +74,31 @@ impl VideoCapture for WindowsCapture {
                                 next.bind()?;
                                 binding = Some(next);
                             }
-                            capture_cached_on_gpu(&mut desktop, &format, gpu.as_ref())
+                            if let Some(generation) = &generation {
+                                if std::time::Instant::now() >= next_topology {
+                                    next_topology = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                                    let current = match gpu::topology() {
+                                        Ok(current) => current,
+                                        Err(error) => { topology_ready = false; return Err(error); }
+                                    };
+                                    if !current.has_outputs() {
+                                        topology_ready = false;
+                                        desktop.take();
+                                    } else if !topology_ready || topology.as_ref() != Some(&current) {
+                                        desktop.take();
+                                        gpu = current.single_adapter().map(WindowsGpu::from_luid)
+                                            .transpose().map_err(|error| Error::Io(std::io::Error::other(error.to_string())))?;
+                                        topology = Some(current);
+                                        topology_ready = true;
+                                        let revision = generation.fetch_add(1, Ordering::AcqRel) + 1;
+                                        tracing::info!(revision, gpu = ?gpu, "display topology updated; recreating capture resources");
+                                    }
+                                }
+                                if !topology_ready {
+                                    return Err(Error::Io(std::io::Error::other("no active display outputs during transition")));
+                                }
+                            }
+                            capture_cached(&mut desktop, &format, gpu.as_ref(), generation.is_some())
                         })();
                         let result = match result {
                             Ok(pixels) => Ok(pixels),
@@ -235,6 +280,7 @@ fn draw_cursor_scaled(
 }
 struct DesktopCapture {
     gpu: Option<WindowsGpu>,
+    dynamic: bool,
     image: CaptureImage,
     bounds: (i32, i32, i32, i32),
     duplication: Option<dxgi::Duplication>,
@@ -251,7 +297,6 @@ struct DesktopConversion {
     width: u32,
     height: u32,
     scaler: ffmpeg_next::software::scaling::Context,
-    rgb: ffmpeg_next::frame::Video,
 }
 impl CaptureImage {
     fn new(width: i32, height: i32) -> Result<Self> {
@@ -325,16 +370,11 @@ impl CaptureImage {
                 width: format.width,
                 height: format.height,
                 scaler,
-                rgb: ffmpeg_next::frame::Video::new(
-                    ffmpeg_next::format::Pixel::RGB24,
-                    format.width,
-                    format.height,
-                ),
             });
         }
 
         // SAFETY: The DIB holds width*height*4 bytes. GDI writes are flushed by the caller;
-        // source and destination do not overlap, and frame planes remain live during sws_scale.
+        // source and destination do not overlap, and buffers remain live during sws_scale.
         unsafe {
             let convert_started = std::time::Instant::now();
             let conversion = self.conversion.as_mut().expect("conversion initialized");
@@ -345,9 +385,13 @@ impl CaptureImage {
                 ptr::null(),
             ];
             let source_stride = [width * 4, 0, 0, 0];
-            let target_stride = [conversion.rgb.stride(0) as i32, 0, 0, 0];
+            let row_bytes = format.width as usize * 3;
+            let length = row_bytes * format.height as usize;
+            // Keep initialized tail padding for SIMD access past the final row.
+            let mut pixels = vec![0; length + 64];
+            let target_stride = [row_bytes as i32, 0, 0, 0];
             let target = [
-                conversion.rgb.data_mut(0).as_mut_ptr(),
+                pixels.as_mut_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -370,27 +414,19 @@ impl CaptureImage {
                 conversion_ms = convert_started.elapsed().as_secs_f64() * 1000.0,
                 "Windows capture stages"
             );
-            let row_bytes = format.width as usize * 3;
-            let mut pixels = Vec::with_capacity(row_bytes * format.height as usize);
-            for row in conversion
-                .rgb
-                .data(0)
-                .chunks_exact(conversion.rgb.stride(0))
-                .take(format.height as usize)
-            {
-                pixels.extend_from_slice(&row[..row_bytes]);
-            }
+            pixels.truncate(length);
             Ok(pixels)
         }
     }
 }
 impl DesktopCapture {
-    fn new(bounds: (i32, i32, i32, i32), gpu: Option<&WindowsGpu>) -> Result<Self> {
-        if let Some(gpu) = gpu {
+    fn new(bounds: (i32, i32, i32, i32), gpu: Option<&WindowsGpu>, dynamic: bool) -> Result<Self> {
+        if let Some(gpu) = gpu.filter(|_| !dynamic) {
             gpu::validate_capture_gpu(gpu)?;
         }
         Ok(Self {
             gpu: gpu.cloned(),
+            dynamic,
             image: CaptureImage::new(bounds.2, bounds.3)?,
             bounds,
             duplication: None,
@@ -429,7 +465,7 @@ impl DesktopCapture {
         }
         let (x, y, width, height) = self.bounds;
         // GDI must not silently capture outputs belonging to another adapter.
-        if let Some(gpu) = &self.gpu {
+        if let Some(gpu) = self.gpu.as_ref().filter(|_| !self.dynamic) {
             gpu::validate_capture_gpu(gpu)?;
         }
         let started = std::time::Instant::now();
@@ -462,13 +498,25 @@ impl DesktopCapture {
     }
 }
 #[cfg(test)]
-fn capture_cached(desktop: &mut Option<DesktopCapture>, format: &VideoFormat) -> Result<Vec<u8>> {
+fn capture_cached_for_test(
+    desktop: &mut Option<DesktopCapture>,
+    format: &VideoFormat,
+) -> Result<Vec<u8>> {
     capture_cached_on_gpu(desktop, format, None)
 }
+#[cfg(test)]
 fn capture_cached_on_gpu(
     desktop: &mut Option<DesktopCapture>,
     format: &VideoFormat,
     gpu: Option<&WindowsGpu>,
+) -> Result<Vec<u8>> {
+    capture_cached(desktop, format, gpu, false)
+}
+fn capture_cached(
+    desktop: &mut Option<DesktopCapture>,
+    format: &VideoFormat,
+    gpu: Option<&WindowsGpu>,
+    dynamic: bool,
 ) -> Result<Vec<u8>> {
     let _dpi = DpiContext::physical_pixels()?;
     // SAFETY: Reading desktop geometry does not acquire resources or modify global DPI state.
@@ -480,6 +528,11 @@ fn capture_cached_on_gpu(
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         )
     };
+    if dynamic && (bounds.2 <= 0 || bounds.3 <= 0) {
+        return Err(Error::Io(std::io::Error::other(
+            "desktop geometry unavailable during display transition",
+        )));
+    }
     if bounds.2 <= 0 || bounds.3 <= 0 || bounds.2 > 32768 || bounds.3 > 32768 {
         return Err(Error::Backend("invalid Windows desktop dimensions".into()));
     }
@@ -487,7 +540,7 @@ fn capture_cached_on_gpu(
         .as_ref()
         .is_none_or(|capture| capture.bounds != bounds)
     {
-        *desktop = Some(DesktopCapture::new(bounds, gpu)?);
+        *desktop = Some(DesktopCapture::new(bounds, gpu, dynamic)?);
     }
     desktop
         .as_mut()
@@ -498,6 +551,70 @@ fn capture_cached_on_gpu(
 mod tests {
     use super::*;
     /// Opt in on an interactive Windows desktop; no screenshot is written to disk.
+    #[test]
+    fn direct_rgb_output_matches_aligned_frame_without_desktop_capture() {
+        for (width, height) in [(2, 2), (18, 10), (64, 48), (126, 72)] {
+            let mut source =
+                ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::BGRA, 64, 48);
+            for (i, byte) in source.data_mut(0).iter_mut().enumerate() {
+                *byte = i.wrapping_mul(37).wrapping_add(i / 31) as u8;
+            }
+            assert_eq!(source.stride(0), 64 * 4);
+            // Null GDI handles own no resources. Only CPU pixels are used by convert.
+            let mut image = CaptureImage {
+                resources: DesktopBitmap {
+                    screen: ptr::null_mut(),
+                    memory: ptr::null_mut(),
+                    bitmap: ptr::null_mut(),
+                    previous: ptr::null_mut(),
+                },
+                bits: source.data_mut(0).as_mut_ptr().cast(),
+                dimensions: (64, 48),
+                conversion: None,
+            };
+            let mut format = VideoFormat {
+                codec: rat_core::config::VideoCodec::Hevc,
+                width,
+                height,
+                fps: 60,
+                bitrate_kbps: 20000,
+            };
+            // Exercise cached context reuse and a changed output size.
+            for _ in 0..2 {
+                let actual = image.convert(&format).unwrap();
+                let mut expected = ffmpeg_next::frame::Video::new(
+                    ffmpeg_next::format::Pixel::RGB24,
+                    format.width,
+                    format.height,
+                );
+                ffmpeg_next::software::scaling::Context::get(
+                    source.format(),
+                    64,
+                    48,
+                    expected.format(),
+                    format.width,
+                    format.height,
+                    ffmpeg_next::software::scaling::Flags::BILINEAR,
+                )
+                .unwrap()
+                .run(&source, &mut expected)
+                .unwrap();
+                assert_eq!(
+                    actual.len(),
+                    format.width as usize * format.height as usize * 3
+                );
+                for row in 0..format.height as usize {
+                    let bytes = format.width as usize * 3;
+                    assert_eq!(
+                        &actual[row * bytes..][..bytes],
+                        &expected.data(0)[row * expected.stride(0)..][..bytes]
+                    );
+                }
+                format.width += 2;
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn desktop_capture_uses_physical_pixels_and_restores_thread_dpi() {
@@ -512,12 +629,12 @@ mod tests {
         };
         let mut desktop = None;
         for _ in 0..3 {
-            let frame = capture_cached(&mut desktop, &format).unwrap();
+            let frame = capture_cached_for_test(&mut desktop, &format).unwrap();
             assert_eq!(frame.len(), 64 * 64 * 3);
             let bitmap = desktop.as_ref().unwrap().image.resources.bitmap;
             let mut resized = format.clone();
             resized.width = 128;
-            let frame = capture_cached(&mut desktop, &resized).unwrap();
+            let frame = capture_cached_for_test(&mut desktop, &resized).unwrap();
             assert_eq!(frame.len(), 128 * 64 * 3);
             assert_eq!(desktop.as_ref().unwrap().image.resources.bitmap, bitmap);
             // SAFETY: Both handles describe DPI contexts on this test thread.
@@ -545,7 +662,7 @@ mod tests {
         for _ in 0..2 {
             let mut desktop = None;
             for _ in 0..5 {
-                let frame = capture_cached(&mut desktop, &format).unwrap();
+                let frame = capture_cached_for_test(&mut desktop, &format).unwrap();
                 assert_eq!(frame.len(), 1920 * 1080 * 3);
                 assert!(
                     desktop.as_ref().unwrap().duplication.is_some(),

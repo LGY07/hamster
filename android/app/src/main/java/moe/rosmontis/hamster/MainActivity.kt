@@ -857,20 +857,12 @@ private fun AdvancedStreamControls(draft: AdvancedStreamSettings, change: (Advan
         Text("默认 150 ms。高延迟链路可先尝试 500 ms；完整帧收齐后立即交付。", style = MaterialTheme.typography.bodySmall)
         NumericOption("RS 每组数据分片数（0 关闭）", draft.fecGroupSize, { change(draft.copy(fecGroupSize = it)) })
         NumericOption("RS 每组校验分片数（1–8）", draft.fecParityShards, { change(draft.copy(fecParityShards = it)) })
-        Text("FEC 默认关闭。每组可恢复不超过校验片数的缺片；增加校验会占用带宽。", style = MaterialTheme.typography.bodySmall)
+        Text("FEC 默认关闭。校验片数为协商上限；GCC 根据 RTT、丢包和帧期限优先选择补发或纠错，所有流量共用带宽预算。", style = MaterialTheme.typography.bodySmall)
         StreamOption("启用带宽探测", draft.bandwidthProbe) { change(draft.copy(bandwidthProbe = it)) }
-        NumericOption("探测排队预算（ms）", draft.probeQueueBudgetMs, { change(draft.copy(probeQueueBudgetMs = it)) })
-        NumericOption("探测间隔（ms）", draft.probeIntervalMs, { change(draft.copy(probeIntervalMs = it)) })
-        StreamOption("使用 CDG 拥塞控制", draft.cdgEnabled) { change(draft.copy(cdgEnabled = it)) }
-        Text("主控端选择此方向的发送策略，连接时由主机验证；关闭 CDG 后使用固定码率 pacing。", style = MaterialTheme.typography.bodySmall)
+        StreamOption("使用 GCC 拥塞控制", draft.gccEnabled) { change(draft.copy(gccEnabled = it)) }
+        Text("主控端选择此方向的发送策略，连接时由主机验证；关闭 GCC 后使用固定码率 pacing。", style = MaterialTheme.typography.bodySmall)
         NumericOption("初始 RTT（ms）", draft.initialRttMs, { change(draft.copy(initialRttMs = it)) })
         NumericOption("初始窗口（包）", draft.initialWindowPackets, { change(draft.copy(initialWindowPackets = it)) })
-        NumericOption("延迟梯度门槛（ms）", draft.delayGradientMs, { change(draft.copy(delayGradientMs = it)) })
-        NumericOption("最小延迟退让间隔（ms）", draft.delayBackoffIntervalMs, { change(draft.copy(delayBackoffIntervalMs = it)) })
-        DecimalStreamOption("延迟退让概率系数", draft.delayProbabilityFactor) { change(draft.copy(delayProbabilityFactor = it)) }
-        DecimalStreamOption("延迟退让窗口乘数", draft.delayBackoffMultiplier) { change(draft.copy(delayBackoffMultiplier = it)) }
-        DecimalStreamOption("丢包退让窗口乘数", draft.lossBackoffMultiplier) { change(draft.copy(lossBackoffMultiplier = it)) }
-        NumericOption("RTT 平滑时间（ms）", draft.rttSmoothingMs, { change(draft.copy(rttSmoothingMs = it)) })
         draft.validationError()?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
 }

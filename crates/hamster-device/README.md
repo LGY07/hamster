@@ -8,6 +8,8 @@ Linux 使用 evdev/uinput，直接创建键盘、相对鼠标、绝对指针及�
 
 Windows 使用 SendInput 支持物理键位、相对/绝对鼠标、五个鼠标按钮及双轴滚轮；CreateSyntheticPointerDevice/InjectSyntheticPointerInput 支持最多 16 点触屏、压力和 Down/Move/Up/Cancel。触屏映射到物理像素虚拟桌面，支持负坐标及混合 DPI，未变化的触点保留在完整帧中，断连取消全部接触。WindowsDevice::new 初始化触控设备，失败返回错误；capabilities 按已初始化后端返回权限。注入需 Windows 10 1809 或更新系统的交互桌面，受 UIPI 完整性级别约束。
 
+Windows wheel 检测到 usbip-win2 驱动和客户端后，会额外挂载 hamster-device 提供的本地 USB Boot HID 键盘。按键状态由 8 字节键盘报告保持，Windows HID 键盘栈负责系统 typematic 重复；Android 重复 KeyEvent 不通过网络转发。驱动不可用时回退到 SendInput。合成键盘与 USB/IP 真实设备桥接并行工作；断连/会话清理会释放所有 HID 按键。该路径目前有 HID 描述符、报告和 USB/IP 请求单元覆盖，尚未在实体 Windows 主机上验证系统枚举及实际长按重复。
+
 Windows 触控板支持已解释的移动、双轴滚动和按钮；原始接触在 device 中解释为单指指针移动与多指滚动，保留小幅移动余量。此路径不创建 Windows Precision Touchpad，不支持其系统三/四指手势或原始触控板设备身份。Linux 保留 uinput 原始触控板，交由 libinput 解释。
 
 DeviceBackend::capabilities 返回实际平台输入能力，wheel 直接使用它注册协商能力，并继续与宿主策略、Token 权限求交。USB、麦克风和隐私控制未实现时不声明支持。

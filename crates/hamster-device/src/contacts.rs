@@ -46,6 +46,39 @@ impl Contacts {
         }
         Ok((next, updates))
     }
+    /// Windows resets native contacts on desktop changes and ReleaseAll. Ignore
+    /// orphaned gesture tails; only an explicit Down may establish a new contact.
+    #[cfg(any(target_os = "windows", test))]
+    pub fn plan_after_reset(
+        &self,
+        device: DeviceId,
+        changes: &[TouchContact],
+    ) -> Result<(Self, Vec<(usize, TouchContact)>)> {
+        if changes.is_empty() || changes.len() > MAX_CONTACTS {
+            return Err(invalid());
+        }
+        for (i, contact) in changes.iter().enumerate() {
+            if changes[..i].iter().any(|other| other.id == contact.id) {
+                return Err(invalid());
+            }
+        }
+        let retained: Vec<_> = changes
+            .iter()
+            .filter(|contact| {
+                contact.phase == ContactPhase::Down
+                    || self
+                        .slots
+                        .iter()
+                        .flatten()
+                        .any(|(d, c)| *d == device && c.id == contact.id)
+            })
+            .cloned()
+            .collect();
+        if retained.is_empty() {
+            return Ok((self.clone(), Vec::new()));
+        }
+        self.plan(device, &retained)
+    }
     pub fn cancel(&self) -> Vec<(usize, TouchContact)> {
         self.slots
             .iter()
@@ -75,6 +108,45 @@ mod tests {
             y: 200,
             pressure: None,
         }
+    }
+    #[test]
+    fn desktop_reset_discards_old_gesture_tail_until_fresh_down() {
+        let empty = Contacts::default();
+        for phase in [ContactPhase::Move, ContactPhase::Up, ContactPhase::Cancel] {
+            let (next, updates) = empty
+                .plan_after_reset(DeviceId(1), &[contact(7, phase)])
+                .unwrap();
+            assert!(updates.is_empty());
+            assert!(next.cancel().is_empty());
+        }
+        let (active, updates) = empty
+            .plan_after_reset(
+                DeviceId(1),
+                &[contact(7, ContactPhase::Up), contact(8, ContactPhase::Down)],
+            )
+            .unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1.id, 8);
+        let (active, _) = active
+            .plan_after_reset(DeviceId(1), &[contact(8, ContactPhase::Move)])
+            .unwrap();
+        assert!(
+            active
+                .plan_after_reset(DeviceId(1), &[contact(8, ContactPhase::Down)])
+                .is_err()
+        );
+        let (done, _) = active
+            .plan_after_reset(DeviceId(1), &[contact(8, ContactPhase::Up)])
+            .unwrap();
+        assert!(done.cancel().is_empty());
+        assert!(
+            empty
+                .plan_after_reset(
+                    DeviceId(1),
+                    &[contact(7, ContactPhase::Up), contact(7, ContactPhase::Up)]
+                )
+                .is_err()
+        );
     }
     #[test]
     fn devices_with_identical_contact_ids_get_distinct_slots() {

@@ -122,9 +122,9 @@ impl<S: Security, U: UdpSocket> Clone for CallbackSession<S, U> {
 }
 impl<S: Security, U: UdpSocket> CallbackSession<S, U> {
     /// Enable session-wide pacing, shared by every clone of this callback handle.
-    pub fn enable_cdg(&self, config: crate::congestion::CdgConfig) -> Result<()> {
+    pub fn enable_gcc(&self, config: crate::congestion::GccConfig) -> Result<()> {
         use transport::SendAccess;
-        self.send.clone().state().enable_cdg(config)
+        self.send.clone().state().enable_gcc(config)
     }
     pub fn token_id(&self) -> crate::security::TokenId {
         self.token_id

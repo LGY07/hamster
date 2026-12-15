@@ -1110,7 +1110,7 @@ mod tests {
 mod transport_json_tests {
     #[test]
     fn android_direction_json_roundtrips_rs_and_rejects_invalid_dimensions() {
-        let json = r#"{"downlink":{"reassembly_timeout_ms":500,"congestion":"cdg","fec":{"rs":{"data_shards":8,"parity_shards":2}}},"uplink":{"congestion":"off","fec":"off"}}"#;
+        let json = r#"{"downlink":{"reassembly_timeout_ms":500,"congestion":"gcc","fec":{"rs":{"data_shards":8,"parity_shards":2}}},"uplink":{"congestion":"off","fec":"off"}}"#;
         let config: rat_core::transport::TransportConfig = serde_json::from_str(json).unwrap();
         config.validate().unwrap();
         assert_eq!(config.downlink.fec.shards(), (8, 2));

@@ -16,6 +16,16 @@ use std::{
 };
 
 pub use hamster_capture::{AudioCapture, VideoCapture};
+#[cfg(any(all(target_os = "windows", feature = "windows"), test))]
+mod recovery;
+/// Concrete codec composition, preserving static codec dispatch.
+pub type HostVideo = rat_core::codec::Backends<
+    rat_core::codec::Backends<
+        rat_backend::codec::FfmpegVideo<rat_backend::codec::Hevc>,
+        rat_backend::codec::FfmpegVideo<rat_backend::codec::Av1>,
+    >,
+    rat_backend::codec::PyroWave,
+>;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod wayland;
 #[cfg(all(target_os = "windows", feature = "windows"))]
@@ -25,14 +35,8 @@ pub mod windows;
 pub trait PlatformBackend: HostBackend + hamster_device::DeviceBackend {
     type Capture: VideoCapture;
     fn capture_source(&self) -> Self::Capture;
-    fn video_backend<C: rat_backend::codec::FfmpegVideoCodec>(
-        &self,
-    ) -> rat_backend::codec::FfmpegVideo<C> {
-        rat_backend::codec::FfmpegVideo::new()
-    }
-    async fn pyro_backend(&self) -> Result<rat_backend::codec::PyroWave> {
-        rat_backend::codec::PyroWave::new().await
-    }
+    type Video: rat_core::codec::VideoCodecBackend + 'static;
+    async fn video_codecs(&self) -> Result<Self::Video>;
     type Audio: AudioCapture;
     /// Initialize the system output source before Ready.
     async fn audio_source(format: AudioFormat, epoch: std::time::Instant) -> Result<Self::Audio>;

@@ -20,6 +20,17 @@ impl WaylandBackend {
     }
 }
 impl PlatformBackend for WaylandBackend {
+    type Video = super::HostVideo;
+    async fn video_codecs(&self) -> Result<Self::Video> {
+        use rat_core::codec::Backends;
+        Ok(Backends(
+            Backends(
+                rat_backend::codec::FfmpegVideo::new(),
+                rat_backend::codec::FfmpegVideo::new(),
+            ),
+            rat_backend::codec::PyroWave::new().await?,
+        ))
+    }
     type Capture = WaylandCapture;
     type Audio = hamster_capture::audio::Capture;
     async fn audio_source(format: AudioFormat, epoch: std::time::Instant) -> Result<Self::Audio> {

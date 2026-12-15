@@ -1,4 +1,5 @@
 //! Bounded loopback USB/IP server. Remote transport remains the authenticated rat session.
+use super::keyboard::{CONFIG as KEYBOARD_CONFIG, DEVICE as KEYBOARD_DEVICE, Keyboard};
 use super::*;
 use rat_core::input::{DeviceId, usb::*};
 use std::{
@@ -22,6 +23,7 @@ struct Device {
     interfaces: Vec<u8>,
     discovery: Option<TransferId>,
     ready: bool,
+    keyboard: Option<Keyboard>,
 }
 struct Client {
     socket: TcpStream,
@@ -116,6 +118,7 @@ impl UsbIpBridge {
             };
             let mut bridge = Self::bind()?;
             bridge.system_client = Some(path);
+            bridge.add_keyboard()?;
             Ok(Some(bridge))
         }
         #[cfg(not(any(
@@ -125,6 +128,56 @@ impl UsbIpBridge {
         {
             Ok(None)
         }
+    }
+    #[cfg(all(target_os = "windows", feature = "usbip-win2"))]
+    fn add_keyboard(&mut self) -> io::Result<()> {
+        if self.devices.contains_key(&super::keyboard::ID) {
+            return Err(invalid("synthetic keyboard id collision"));
+        }
+        self.devices.insert(
+            super::keyboard::ID,
+            Device {
+                info: UsbDevice {
+                    id: super::keyboard::ID,
+                    speed: UsbSpeed::Full,
+                    descriptor: KEYBOARD_DEVICE,
+                },
+                config: KEYBOARD_CONFIG.to_vec(),
+                endpoints: HashMap::from([(0x81, TransferKind::Interrupt)]),
+                interfaces: vec![0],
+                discovery: None,
+                ready: true,
+                keyboard: Some(Keyboard::default()),
+            },
+        );
+        Ok(())
+    }
+    /// Update the local HID keyboard state. Windows generates typematic repeats from this held state.
+    pub fn set_keyboard_key(&mut self, usage: u16, pressed: bool) -> io::Result<()> {
+        let keyboard = self
+            .devices
+            .get_mut(&super::keyboard::ID)
+            .and_then(|device| device.keyboard.as_mut())
+            .ok_or_else(|| invalid("synthetic keyboard unavailable"))?;
+        if keyboard.set(usage, pressed) {
+            Ok(())
+        } else {
+            Err(invalid("unsupported keyboard usage"))
+        }
+    }
+    pub fn release_keyboard(&mut self) {
+        if let Some(keyboard) = self
+            .devices
+            .get_mut(&super::keyboard::ID)
+            .and_then(|device| device.keyboard.as_mut())
+        {
+            keyboard.release_all();
+        }
+    }
+    pub fn has_keyboard(&self) -> bool {
+        self.devices
+            .get(&super::keyboard::ID)
+            .is_some_and(|device| device.keyboard.is_some())
     }
     pub fn port(&self) -> io::Result<u16> {
         Ok(self.listener.local_addr()?.port())
@@ -220,6 +273,7 @@ impl UsbIpBridge {
                         interfaces: Vec::new(),
                         discovery: Some(id),
                         ready: false,
+                        keyboard: None,
                     },
                 );
             }
@@ -641,6 +695,38 @@ impl UsbIpBridge {
         }
         let payload = c.input[48..48 + length].to_vec();
         c.input.drain(..48 + length);
+        if device == super::keyboard::ID {
+            let response = {
+                let keyboard = self
+                    .devices
+                    .get_mut(&device)
+                    .and_then(|device| device.keyboard.as_mut())
+                    .ok_or_else(|| invalid("synthetic keyboard unavailable"))?;
+                if submit.endpoint == 0 && submit.setup[0] == 0x21 && submit.setup[1] == 0x0b {
+                    let value = u16::from_le_bytes([submit.setup[2], submit.setup[3]]);
+                    if value > 1 || submit.length != 0 {
+                        return Err(invalid("invalid synthetic keyboard protocol"));
+                    }
+                    keyboard.set_protocol(value as u8);
+                }
+                local_keyboard_response(
+                    submit.endpoint,
+                    submit.direction_in,
+                    submit.length as usize,
+                    submit.setup,
+                    keyboard.report(),
+                    keyboard.protocol(),
+                )?
+            };
+            let mut reply = [0_u8; 48];
+            reply[..4].copy_from_slice(&3_u32.to_be_bytes());
+            reply[4..8].copy_from_slice(&sequence.to_be_bytes());
+            reply[24..28].copy_from_slice(&(response.len() as u32).to_be_bytes());
+            let client = self.clients.get_mut(&id).unwrap();
+            client.output.extend(reply);
+            client.output.extend(response);
+            return Ok(());
+        }
         let mut followups = VecDeque::new();
         let operation = if submit.endpoint == 0 {
             if (submit.setup[0] & 0x80 != 0) != submit.direction_in
@@ -803,6 +889,43 @@ fn import_reply(d: &Device) -> Vec<u8> {
     reply[319] = d.config[4];
     reply
 }
+
+fn local_keyboard_response(
+    endpoint: u8,
+    direction_in: bool,
+    requested: usize,
+    setup: [u8; 8],
+    report: [u8; 8],
+    protocol: u8,
+) -> io::Result<Vec<u8>> {
+    if endpoint == 1 && direction_in {
+        return Ok(report[..requested.min(report.len())].to_vec());
+    }
+    if endpoint != 0 || direction_in != (setup[0] & 0x80 != 0) {
+        return Err(invalid("unsupported synthetic keyboard endpoint request"));
+    }
+    let request = setup[1];
+    let value = u16::from_le_bytes([setup[2], setup[3]]);
+    let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+    let report_bytes: &[u8] = &report;
+    let data: &[u8] = match (setup[0], request, value >> 8, value as u8) {
+        (0x80, 6, 1, _) => &KEYBOARD_DEVICE,
+        (0x80, 6, 2, _) => &KEYBOARD_CONFIG,
+        (0x81, 6, 0x22, _) => &super::keyboard::REPORT_DESCRIPTOR,
+        (0xa1, 0x03, _, _) => &[protocol],
+        (0xa1, 0x01, _, _) => report_bytes, // GET_REPORT (input).
+        (0x81, 0x0a, _, _) => &[0],         // GET_INTERFACE.
+        (0x80, 0x08, _, _) => &[1],         // Configuration is active.
+        (0x21, 0x09, _, _)
+        | (0x21, 0x0a, _, _)
+        | (0x21, 0x0b, _, _)
+        | (0x00, 0x05, _, _)
+        | (0x00, 0x09, _, _) => &[],
+        _ => return Err(invalid("unsupported synthetic keyboard control request")),
+    };
+    Ok(data[..requested.min(length).min(data.len())].to_vec())
+}
+
 fn status(s: UsbStatus) -> i32 {
     match s {
         UsbStatus::Success => 0,
@@ -850,6 +973,70 @@ mod tests {
             _ => panic!("expected request"),
         }
     }
+
+    #[test]
+    fn synthetic_keyboard_serves_hid_descriptors_and_report_requests_locally() {
+        assert_eq!(super::super::keyboard::DEVICE[0], 18);
+        assert_eq!(parse_config(&KEYBOARD_CONFIG).unwrap().0, [0]);
+        let report = [2, 0, 4, 0, 0, 0, 0, 0];
+        let descriptor =
+            local_keyboard_response(0, true, 255, [0x81, 6, 0, 0x22, 0, 0, 63, 0], report, 0)
+                .unwrap();
+        assert_eq!(descriptor, super::super::keyboard::REPORT_DESCRIPTOR);
+        let input = local_keyboard_response(1, true, 8, [0; 8], report, 0).unwrap();
+        assert_eq!(input, report);
+        assert!(local_keyboard_response(2, true, 8, [0; 8], report, 0).is_err());
+    }
+
+    #[cfg(all(target_os = "windows", feature = "usbip-win2"))]
+    #[test]
+    fn synthetic_keyboard_usbip_import_reads_current_held_report() {
+        let mut bridge = UsbIpBridge::bind().unwrap();
+        bridge.add_keyboard().unwrap();
+        bridge.set_keyboard_key(0xe1, true).unwrap();
+        bridge.set_keyboard_key(42, true).unwrap();
+        let mut socket =
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, bridge.port().unwrap())).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut import = [0; 40];
+        import[..2].copy_from_slice(&VERSION.to_be_bytes());
+        import[2..4].copy_from_slice(&OP_REQ_IMPORT.to_be_bytes());
+        let bus_id = UsbIpBridge::bus_id(super::super::keyboard::ID);
+        import[8..8 + bus_id.len()].copy_from_slice(bus_id.as_bytes());
+        socket.write_all(&import).unwrap();
+        bridge.pump().unwrap();
+        let mut reply = [0; 320];
+        socket.read_exact(&mut reply).unwrap();
+
+        let mut submit = [0; 48];
+        submit[..4].copy_from_slice(&CMD_SUBMIT.to_be_bytes());
+        submit[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        submit[8..12].copy_from_slice(&0x10001_u32.to_be_bytes());
+        submit[12..16].copy_from_slice(&1_u32.to_be_bytes());
+        submit[16..20].copy_from_slice(&1_u32.to_be_bytes());
+        submit[24..28].copy_from_slice(&8_u32.to_be_bytes());
+        socket.write_all(&submit).unwrap();
+        bridge.pump().unwrap();
+        let mut response = [0; 56];
+        socket.read_exact(&mut response).unwrap();
+        assert_eq!(be_u32(&response[..4]), 3);
+        assert_eq!(be_u32(&response[24..28]), 8);
+        assert_eq!(&response[48..], &[2, 0, 42, 0, 0, 0, 0, 0]);
+
+        bridge.set_keyboard_key(42, false).unwrap();
+        bridge.release_keyboard();
+        assert_eq!(
+            bridge.devices[&super::super::keyboard::ID]
+                .keyboard
+                .as_ref()
+                .unwrap()
+                .report(),
+            [0; 8]
+        );
+    }
+
     fn imported() -> (UsbIpBridge, TcpStream) {
         let mut bridge = UsbIpBridge::bind().unwrap();
         bridge

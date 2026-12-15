@@ -18,10 +18,10 @@ fn usb_chunk() -> Bytes {
     .unwrap()
 }
 #[test]
-fn usb_uses_shared_media_window_and_range_ack_drives_cdg_once() {
+fn usb_uses_shared_media_window_and_range_ack_drives_gcc_once() {
     futures_lite::future::block_on(async {
         let (mut a, mut b) = pair(&Chacha20Psk::new([42; 32])).await;
-        a.enable_cdg(CdgConfig {
+        a.enable_gcc(GccConfig {
             min_bitrate_bps: 256_000,
             initial_bitrate_bps: 2_000_000,
             max_bitrate_bps: 20_000_000,
@@ -29,7 +29,7 @@ fn usb_uses_shared_media_window_and_range_ack_drives_cdg_once() {
         .unwrap();
         a.send.enqueue(usb_chunk()).unwrap();
         assert_eq!(a.send.pending[0].class, 2);
-        let window = a.send.cdg.as_ref().unwrap().stats().window_bytes;
+        let window = a.send.gcc.as_ref().unwrap().stats().window_bytes;
         let at = a.send.timing.now();
         a.send.flight.sent(999, at, window);
         send_retry(&a.socket, &mut a.send).await.unwrap();
@@ -38,7 +38,7 @@ fn usb_uses_shared_media_window_and_range_ack_drives_cdg_once() {
         send_retry(&a.socket, &mut a.send).await.unwrap();
         assert!(a.stats().reliable_in_flight_bytes > 512);
         assert_eq!(a.stats().media_in_flight_bytes, 0);
-        assert!(a.send.cdg.as_ref().unwrap().stats().target_bitrate_bps > 0);
+        assert!(a.send.gcc.as_ref().unwrap().stats().target_bitrate_bps > 0);
         b.receive_test(&read_packet(&b).await).await.unwrap();
         a.receive_test(&read_packet(&a).await).await.unwrap(); // Message ACK.
         assert!(a.send.pending.is_empty());
@@ -48,6 +48,7 @@ fn usb_uses_shared_media_window_and_range_ack_drives_cdg_once() {
             b.send_datagram(&Datagram::MediaAck {
                 ranges: ranges.clone(),
                 delay_us: 0,
+                arrivals: Default::default(),
             })
             .await
             .unwrap();
@@ -59,10 +60,10 @@ fn usb_uses_shared_media_window_and_range_ack_drives_cdg_once() {
     });
 }
 #[test]
-fn sustained_usb_and_video_share_cdg_and_both_complete_in_order() {
+fn sustained_usb_and_video_share_gcc_and_both_complete_in_order() {
     futures_lite::future::block_on(async {
         let (mut a, mut b) = pair(&Chacha20Psk::new([42; 32])).await;
-        a.enable_cdg(CdgConfig {
+        a.enable_gcc(GccConfig {
             min_bitrate_bps: 256_000,
             initial_bitrate_bps: 2_000_000,
             max_bitrate_bps: 20_000_000,
@@ -115,6 +116,7 @@ fn sustained_usb_and_video_share_cdg_and_both_complete_in_order() {
             b.send_datagram(&Datagram::MediaAck {
                 ranges,
                 delay_us: 0,
+                arrivals: Default::default(),
             })
             .await
             .unwrap();
@@ -131,7 +133,7 @@ fn sustained_usb_and_video_share_cdg_and_both_complete_in_order() {
 fn usb_retry_has_distinct_packet_budget_and_one_message_delivery() {
     futures_lite::future::block_on(async {
         let (mut a, mut b) = pair(&Chacha20Psk::new([42; 32])).await;
-        a.enable_cdg(CdgConfig {
+        a.enable_gcc(GccConfig {
             min_bitrate_bps: 256_000,
             initial_bitrate_bps: 2_000_000,
             max_bitrate_bps: 20_000_000,
@@ -160,6 +162,7 @@ fn usb_retry_has_distinct_packet_budget_and_one_message_delivery() {
         b.send_datagram(&Datagram::MediaAck {
             ranges,
             delay_us: 0,
+            arrivals: Default::default(),
         })
         .await
         .unwrap();
@@ -583,7 +586,7 @@ fn media_ack_releases_real_window_and_rtt_drives_controller() {
     futures_lite::future::block_on(async {
         let (mut sender, mut receiver) = pair(&Chacha20Psk::new([42; 32])).await;
         sender
-            .enable_cdg(CdgConfig {
+            .enable_gcc(GccConfig {
                 min_bitrate_bps: 64_000,
                 initial_bitrate_bps: 10_000_000,
                 max_bitrate_bps: 20_000_000,
@@ -724,7 +727,7 @@ fn overlapping_sends_reuse_all_retained_buffers() {
 }
 
 #[test]
-fn inline_ack_ranges_preserve_v1_layout_and_reject_overflow() {
+fn gcc_ack_ranges_and_arrivals_are_bounded_and_roundtrip() {
     for count in [0, 1, 32] {
         let old: Vec<_> = (0..count)
             .map(|i| AckRange {
@@ -736,16 +739,25 @@ fn inline_ack_ranges_preserve_v1_layout_and_reject_overflow() {
         let encoded = encode(&Datagram::MediaAck {
             ranges,
             delay_us: 123,
+            arrivals: Default::default(),
         })
         .unwrap();
         // Postcard's enum variant index followed by the old Vec field layout.
-        let old_wire = postcard::to_allocvec(&(6u32, &old, 123u64)).unwrap();
+        let old_wire =
+            postcard::to_allocvec(&(6u32, &old, 123u64, Vec::<crate::flight::Arrival>::new()))
+                .unwrap();
         assert_eq!(&encoded[..], &old_wire);
-        let Datagram::MediaAck { ranges, delay_us } = decode(&old_wire).unwrap() else {
+        let Datagram::MediaAck {
+            ranges,
+            delay_us,
+            arrivals,
+        } = decode(&old_wire).unwrap()
+        else {
             panic!("ACK expected");
         };
         assert_eq!(ranges.len(), count as usize);
         assert_eq!(delay_us, 123);
+        assert!(arrivals.is_empty());
         assert!(
             ranges
                 .iter()
@@ -754,7 +766,9 @@ fn inline_ack_ranges_preserve_v1_layout_and_reject_overflow() {
         );
     }
     let oversized: Vec<_> = (0..33).map(|i| AckRange { first: i, last: i }).collect();
-    let wire = postcard::to_allocvec(&(6u32, oversized, 0u64)).unwrap();
+    let wire =
+        postcard::to_allocvec(&(6u32, oversized, 0u64, Vec::<crate::flight::Arrival>::new()))
+            .unwrap();
     assert!(decode::<Datagram<'_>>(&wire).is_err());
 }
 #[test]
@@ -1543,5 +1557,74 @@ fn reliable_channels_estimate_retry_timeouts_independently() {
         assert_eq!(retry.2, ReliableChannel::Control);
         assert!(a.send.retry().unwrap().is_none());
         assert_eq!(a.send.pending[1].attempts, 1);
+    });
+}
+
+#[test]
+fn gcc_adapts_fec_within_negotiated_bounds_and_deadline() {
+    futures_lite::future::block_on(async {
+        let (mut a, _) = pair(&Chacha20Psk::new([42; 32])).await;
+        a.send.fec_group_size = 8;
+        a.send.fec_parity_shards = 2;
+        a.enable_gcc(GccConfig {
+            min_bitrate_bps: 5000,
+            initial_bitrate_bps: 1_000_000,
+            max_bitrate_bps: 10_000_000,
+        })
+        .unwrap();
+        for (rtt, ttl, group, parity) in [
+            (20_000, 150, 0, 0),
+            (120_000, 150, 8, 2),
+            (20_000, 10, 8, 2),
+        ] {
+            let gcc = a.send.gcc.as_mut().unwrap();
+            let feedback = (0..20)
+                .map(|i| rat_gcc::PacketFeedback {
+                    sequence: i,
+                    send_us: i as i64 * 1000,
+                    receive_us: Some(100_000 + i as i64 * 1000),
+                    bytes: 1000,
+                    prior_unacked: 0,
+                    received: true,
+                    loss_report: true,
+                    audio: false,
+                    probe: None,
+                    ambiguous: false,
+                })
+                .collect();
+            gcc.feedback(
+                &crate::flight::Delivery {
+                    bytes: 20_000,
+                    rtt: Some(rtt),
+                    feedback,
+                    lost: false,
+                    lost_bytes: 0,
+                },
+                150_000,
+                0,
+            );
+            gcc.tick(150_000);
+            a.send.send_ttl = Duration::from_millis(ttl);
+            let mut media = EncodedMedia::new(&crate::protocol::MediaPacket {
+                track: crate::protocol::Track::Video,
+                timestamp_us: 0,
+                keyframe: true,
+                data: vec![1; 4000].into(),
+            })
+            .unwrap();
+            a.send.reserve_protected(&mut media).unwrap();
+            assert_eq!((media.group, media.parity_shards), (group, parity));
+        }
+        a.send.fec_group_size = 0;
+        a.send.fec_parity_shards = 0;
+        let mut media = EncodedMedia::new(&crate::protocol::MediaPacket {
+            track: crate::protocol::Track::Video,
+            timestamp_us: 0,
+            keyframe: true,
+            data: vec![1; 4000].into(),
+        })
+        .unwrap();
+        a.send.reserve_protected(&mut media).unwrap();
+        assert_eq!((media.group, media.parity_shards), (0, 0));
     });
 }

@@ -123,10 +123,12 @@ Datagram 使用以下 postcard 枚举布局：
              expired_frames:u64, received_datagrams:u64, highest_received_sequence:Option<u64> }
 4 TimingProbe { sent_us:u64 }
 5 TimingReply { sent_us:u64, received_us:u64, replied_us:u64 }
-6 MediaAck { ranges:Vec<AckRange>, delay_us:u64 }
+6 MediaAck { ranges:Vec<AckRange>, delay_us:u64, arrivals:Vec<Arrival> }
 7 ProtectedMedia { track:Track, frame:u64, index:u32, total:u32, group:u8,
                    parity:bool, parity_shards:u8, data:Vec<u8> }
 8 MediaNack { track:Track, frame:u64, missing:Vec<u32>, remaining_ms:u64 }
+9 CongestionProbe { data:bytes } // authenticated padding, at most 1000 bytes
+Arrival { sequence:u64, received_us:u64 }
 AckRange: first:u64, last:u64
 ReliableChannel: 0 Control, 1 Usb
 ```
@@ -242,7 +244,7 @@ MediaPacket: track:Track, timestamp_us:u64, keyframe:bool, data:Vec<u8>
 Track: 0 Video, 1 SystemAudio, 2 Microphone
 ```
 
-`black_screen` 表示本地画面隐私，具体实现由受控端决定，不协商显示器电源策略。`PrivacyApplied` 确认已应用的隐私状态，不保证物理显示器已断电；平台清理、锁屏与恢复策略不属于线格式。
+`black_screen` 表示本地画面隐私，具体实现由受控端决定，不协商显示器电源策略。`PrivacyApplied` 确认已应用的隐私状态，不保证物理显示器已断电；平台清理、锁屏与恢复策略不属于线格式。当前 Windows 实现先应用采集排除的纯黑遮罩，再请求显示器休眠；输入唤醒后仍保留遮罩，不循环强制关屏。显示器电源请求本身不请求锁屏；会话断开时的既有锁屏策略保留。
 
 视频和系统音频由受控端发送，麦克风由主控端发送。输入、麦克风、隐私按协商权限检查。时间戳为媒体时钟的相对微秒。
 
@@ -275,7 +277,7 @@ UTF-8，禁止 NUL；String 按 postcard 的字节长度 varint 后接 UTF-8 字
 
 每方向的 Control 与 Usb 通道分别维护从 0 递增的 reliable id、32 条滑动窗口、expected 序号和重传 RTT 估计。Ack(channel,id) 只确认对应通道的消息；每通道接收端最多缓存 expected..expected+31，并严格按本通道 id 交付。通道间不保证交付顺序：USB 缺片不会形成输入/控制的顺序屏障，控制缺片也不阻塞 USB；USB 各设备仍共用一个有序 USB 通道。应用背压时不确认无法缓存的消息。初始 RTO 80 ms；无重传 ACK 采样 RTT，SRTT/RTTVAR 按 1/8、1/4 平滑，RTO=clamp(SRTT+4×RTTVAR,40 ms,2 s)，重试按 2 倍退避（最多 16 倍）；首次发送后 5 秒未确认则会话失败。
 
-接收窗口内消息时缓存并 ACK，连续前缀按通道内顺序交付；较小 id 仅重发该通道 ACK；超出窗口的 id 忽略。两个通道共用最多 64 条可靠发送积压、64 项接收重排/事件额度及原有内存上限；USB 在发送和接收可靠积压中各最多占 28 项，保留非 USB 准入空间。接收队列满时不确认新消息。所有通道与媒体共用包序号、flight 字节窗口、CDG 与 pacer；通道独立不保证公共预算耗尽时仍能发送。任一可靠通道超时仍结束整个会话。ACK 只表示协议接收，不代表
+接收窗口内消息时缓存并 ACK，连续前缀按通道内顺序交付；较小 id 仅重发该通道 ACK；超出窗口的 id 忽略。两个通道共用最多 64 条可靠发送积压、64 项接收重排/事件额度及原有内存上限；USB 在发送和接收可靠积压中各最多占 28 项，保留非 USB 准入空间。接收队列满时不确认新消息。所有通道与媒体共用包序号、flight 字节窗口、GCC 与 pacer；通道独立不保证公共预算耗尽时仍能发送。任一可靠通道超时仍结束整个会话。ACK 只表示协议接收，不代表
 OS 操作完成。
 
 ## 媒体载荷与分片约束
@@ -297,7 +299,7 @@ siting。所有帧为独立关键帧，keyframe=true；尺寸必须与协商结�
 
 超限或过期媒体丢弃；接收端可发送 RequestKeyframe 请求新的关键帧。
 
-本版支持可选 RS FEC 和 CDG 拥塞控制；不支持 NAT 穿透或地址迁移。PSK 不提供前向保密；初始握手没有 cookie，伪造 HELLO 可能占用 listener
+本版支持可选 RS FEC 和 GCC 拥塞控制；不支持 NAT 穿透或地址迁移。PSK 不提供前向保密；初始握手没有 cookie，伪造 HELLO 可能占用 listener
 至超时。
 
 ## 触控数据布局
@@ -382,7 +384,7 @@ Datagram.Ack(Usb,300)           01 01 AC 02
 InputEvent.MouseWheel(-1, 1)    04 01 02
 Control.Data(Input(ReleaseAll)) 04 01 07
 Selection(HEVC 2x2, 1fps, 64kbps; PCM 8000Hz mono; all permissions false):
-02 01 00 01 00 00 02 02 01 40 00 C0 3E 01 00 00 00 00 00 00 00 96 01 01 00 14 0A 02 F4 03 00 00 00 00 00 00 32 40 CD 3B 7F 66 9E A0 E6 3F 00 00 00 00 00 00 E0 3F 64 01 05 E8 07 96 01 00 00 14 0A 02 F4 03 00 00 00 00 00 00 32 40 CD 3B 7F 66 9E A0 E6 3F 00 00 00 00 00 00 E0 3F 64 01 05 E8 07
+02 01 00 01 00 00 02 02 01 40 00 C0 3E 01 00 00 00 00 00 00 00 96 01 01 00 14 0A 01 96 01 00 00 14 0A 01
 ```
 
 ## 并发会话
@@ -398,34 +400,28 @@ REPLY，不创建新会话。一个对端的错误、超时或关闭不得终止
 
 ## 双向传输选择
 
-TransportCapabilities 字段顺序：cdg:bool, rs:bool, max_data_shards:u8, max_parity_shards:u8。
+TransportCapabilities 字段顺序：gcc:bool, rs:bool, max_data_shards:u8, max_parity_shards:u8。
 TransportConfig 字段顺序：downlink:DirectionConfig, uplink:DirectionConfig。下行为受控→主控的视频/系统音频，上行为主控→受控的麦克风。
-DirectionConfig 字段顺序：reassembly_timeout_ms:u64, congestion:CongestionAlgorithm, fec:FecConfig, cdg:CdgParameters。
-CongestionAlgorithm 编号：0 Off（固定速率 pacing）、1 Cdg。FecConfig 编号：0 Off、1 Rs { data_shards:u8, parity_shards:u8 }。
+DirectionConfig 字段顺序：reassembly_timeout_ms:u64, congestion:CongestionAlgorithm, fec:FecConfig, gcc:GccParameters。
+CongestionAlgorithm 编号：0 Off（固定速率 pacing）、1 Gcc。FecConfig 编号：0 Off、1 Rs { data_shards:u8, parity_shards:u8 }。
 
-重组期限为 1–10000 ms，作用于方向接收端；音频实际期限取 min(协商期限,40 ms)。RS 为 4–32 数据片、1–8 校验片，并受能力上限约束。默认下行 CDG 开、上行 CDG 关，双向 FEC 关、重组期限 150 ms。主控只能选择双方支持的参数；无法接受时拒绝，Ready 确认原 Selection，禁止静默替换。
+重组期限为 1–10000 ms，作用于方向接收端；音频实际期限取 min(协商期限,40 ms)。RS 为 4–32 数据片、1–8 校验片，并受能力上限约束。默认下行 GCC 开、上行 GCC 关，双向 FEC 关、重组期限 150 ms。主控只能选择双方支持的参数；无法接受时拒绝，Ready 确认原 Selection，禁止静默替换。
 
-CdgParameters 的字段按以下顺序编码（f64 为 IEEE 754 小端 8 字节）：
+GccParameters 的字段按以下顺序编码：
 
 | 字段 | 类型 | 有效范围 |
 | --- | --- | --- |
 | initial_rtt_ms | u64 | 1–5000 |
 | initial_window_packets | u32 | 2–8192 |
-| delay_gradient_ms | u32 | 1–1000 |
-| delay_backoff_interval_ms | u64 | 1–60000 |
-| delay_probability_factor | f64 | 有限值，0.001–1000 |
-| delay_backoff_multiplier | f64 | 有限值，0.01 ≤ x < 1 |
-| loss_backoff_multiplier | f64 | 有限值，0.01 ≤ x < 1 |
-| rtt_smoothing_ms | u64 | 1–60000 |
 | bandwidth_probe | bool | false / true |
-| probe_queue_budget_ms | u32 | 1–20 |
-| probe_interval_ms | u64 | 200–60000 |
 
 ## 分片确认、恢复与采样
 
-ProtectedMedia 的 frame 从 0 起每轨递增。无 FEC 时 group=0、parity_shards=0；启用 RS 时 group 为数据片数，parity_shards 为校验片数，须符合协商参数。单数据片帧允许省略校验。数据片 index 为帧内数据片下标；校验片 index=组序号×parity_shards+组内校验序号。每组数据后发送校验，尾组立即补校验；校验片始终 1000 字节，尾数据片补零参与编码。
+ProtectedMedia 的 frame 从 0 起每轨递增。无 FEC 时 group=0、parity_shards=0；启用 RS 时 group 为数据片数，parity_shards 为校验片数，须符合协商数据分组及校验上限。每帧允许 group=0/parity_shards=0 省略 FEC，或使用 1 至协商上限的校验片；同一帧头必须一致。数据片 index 为帧内数据片下标；校验片 index=组序号×parity_shards+组内校验序号。每组数据后发送校验，尾组立即补校验；校验片始终 1000 字节，尾数据片补零参与编码。
 
 RS 使用 GF(256)、多项式 0x11d、系统化 Vandermonde 生成矩阵；尾组以实际数据片数构建系统码。组内任意最多 parity_shards 个数据/校验片丢失可恢复。全部分片须先认证，恢复不伪造原包 ACK。按轨顺序交付，迟到旧帧不复活；视频损失后等待关键帧恢复，完整关键帧可在至少 20 ms 乱序宽限后跳过损坏参考链。RequestKeyframe 最短间隔为 max(100 ms,2×探测 RTT)。
+
+MediaAck 的 arrivals 最多 16 条，按 sequence 严格递增且属于 ranges，received_us 是接收端会话单调微秒时间，不要求两端时钟同步。接收端分批发送全部保留的时间戳（队列上限 8192，每次维护最多 16 批），发送端允许确认先释放 flight、时间戳后到，后到样本不重复计入交付/丢失统计；等待时间戳最多五秒。确认数据报丢失可能丢失部分时间样本。
 
 MediaAck 最多包含 32 个升序、不重叠闭区间，确认媒体及已接受的 Reliable 数据报包序号；背压拒收的消息不确认。delay_us 为最高已收数据序号的接收等待时间，上限 100000。新数据最短每 5 ms 批量确认，末次数据后 200 ms 内每 25 ms 重发快照。重复确认不重复记账。Ack(channel,id) 结束对应通道消息重试，MediaAck 释放对应包的网络预算，两者独立；均不证明应用或 OS 操作完成。
 
@@ -434,3 +430,10 @@ MediaNack 只请求数据片的绝对索引，每请求 1–64 项，不请求�
 Feedback 为累计观测，约每 100 ms 发送，不确认分片或触发补发。帧数/字节数为完成接收累计值，分片数/字节数为首次接收有效片累计值；backlog 包括未完成重组及完成待消费媒体。feedback_time_ms 为本端传输建立后的单调毫秒数，仅用于相邻快照差值；highest_received_sequence 为已认证包高水位。缺失序号估计可能因乱序到达而减少，不等于最终丢包数。
 
 TimingProbe/TimingReply 使用各端单调微秒时钟。请求端抵达时间为 t4，RTT=(t4-t1)-(t3-t2)，peer-minus-local offset=((t2-t1)+(t3-t4))/2。未知、重复、不合理处理时间或超过五秒的响应不采纳，不重传采样。每端最多每 250 ms 请求一次；时钟估计与提交时间均不等同物理显示延迟。
+
+
+GCC 实现位于 rat-gcc，来源与固定 WebRTC main 提交见该 crate README。通过逐包发送/到达时间驱动 InterArrivalDelta、Trendline、AIMD、RobustThroughput、LossBasedBweV2、ALR 和探测控制器；没有引入 RTP/RTCP、ICE 或 WebRTC 会话层。CongestionProbe 与原始媒体、RS、补发、可靠消息共用 flight/pacer，使用独立认证序号，接收后仅触发确认，不交付应用。
+
+恢复策略采用发送端 GCC RTT：≤40 ms 优先 ARQ，≥80 ms 优先 FEC，中间保留滞回（ARQ 保持至60 ms，FEC 保持至60 ms）。ARQ 优先最多连续两片补发后发送原始片，FEC 优先每四片原始片允许一片补发；无原始片时仍允许有效补发。补发预计无法在剩余期限到达时淘汰。已取得 ACK 速率样本、低延迟、丢包≤3%且剩余发送期限足够时可省略每帧 FEC，已取得 ACK 速率样本且期限足够的其他低延迟情况至多一片校验；高延迟保留协商冗余上限。FEC 关闭时不会自动开启，冗余不绕过拥塞预算。此策略属于 hamster 的恢复调度，非 WebRTC GCC 自带的 ARQ/FEC 实现。
+
+开发期协议 VERSION 保持 1；GCC 参数布局、MediaAck 时间戳和 CongestionProbe 是线格式变更，必须同时更新两端，不与旧 CDG 构建互通。

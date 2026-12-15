@@ -313,6 +313,7 @@ fn usb_duplex_uses_authenticated_reliable_channel_and_checks_direction() {
             .await
             .unwrap();
         let peer = listener.local_addr().unwrap();
+        let controller_done = std::sync::atomic::AtomicBool::new(false);
         let host = async {
             let (mut io, ()) = SessionIo::accept(
                 listener,
@@ -363,6 +364,11 @@ fn usb_duplex_uses_authenticated_reliable_channel_and_checks_direction() {
                 }
             }
             io.flush(Duration::from_secs(1)).await.unwrap();
+            // Keep the peer alive until the sender has consumed final ACKs.
+            while !controller_done.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline);
+                futures_lite::future::yield_now().await;
+            }
         };
         let controller = async {
             let (mut io, ()) = SessionIo::<Psk, U>::connect(
@@ -414,6 +420,7 @@ fn usb_duplex_uses_authenticated_reliable_channel_and_checks_direction() {
             .await
             .unwrap();
             io.flush(Duration::from_secs(1)).await.unwrap();
+            controller_done.store(true, Ordering::Release);
         };
         futures_lite::future::zip(host, controller).await;
     });
@@ -450,10 +457,8 @@ fn handshake_wire_vectors_match_protocol_document() {
     offer.audio.channels = 1;
     offer.permissions = Permissions::default();
     let bytes = [
-        2, 1, 0, 1, 0, 0, 2, 2, 1, 64, 0, 192, 62, 1, 0, 0, 0, 0, 0, 0, 0, 150, 1, 1, 0, 20, 10, 2,
-        244, 3, 0, 0, 0, 0, 0, 0, 50, 64, 205, 59, 127, 102, 158, 160, 230, 63, 0, 0, 0, 0, 0, 0,
-        224, 63, 100, 1, 5, 232, 7, 150, 1, 0, 0, 20, 10, 2, 244, 3, 0, 0, 0, 0, 0, 0, 50, 64, 205,
-        59, 127, 102, 158, 160, 230, 63, 0, 0, 0, 0, 0, 0, 224, 63, 100, 1, 5, 232, 7,
+        2, 1, 0, 1, 0, 0, 2, 2, 1, 64, 0, 192, 62, 1, 0, 0, 0, 0, 0, 0, 0, 150, 1, 1, 0, 20, 10, 1,
+        150, 1, 0, 0, 20, 10, 1,
     ];
     assert_eq!(
         transport::encode(&WireMessage::Selection(offer))
@@ -585,7 +590,7 @@ fn controller_transport_selection_is_applied_in_both_directions() {
         };
         offer.transport.downlink.congestion = CongestionAlgorithm::Off;
         offer.transport.downlink.reassembly_timeout_ms = 500;
-        offer.transport.uplink.congestion = CongestionAlgorithm::Cdg;
+        offer.transport.uplink.congestion = CongestionAlgorithm::Gcc;
         offer.transport.uplink.reassembly_timeout_ms = 300;
         let expected = offer.transport;
         let host = async {
@@ -599,7 +604,7 @@ fn controller_transport_selection_is_applied_in_both_directions() {
             .await
             .unwrap();
             assert_eq!(io.negotiated().transport, expected);
-            assert!(io.stats().cdg.is_none());
+            assert!(io.stats().gcc.is_none());
             assert_eq!(io.stream_config().fec_group_size, 8);
             assert_eq!(io.stream_config().fec_parity_shards, 2);
             assert_eq!(io.stream_config().reassembly_timeout_ms, 300);
@@ -615,7 +620,7 @@ fn controller_transport_selection_is_applied_in_both_directions() {
             .await
             .unwrap();
             assert_eq!(io.negotiated().transport, expected);
-            assert!(io.stats().cdg.is_some());
+            assert!(io.stats().gcc.is_some());
             assert_eq!(io.stream_config().fec_group_size, 0);
             assert_eq!(io.stream_config().reassembly_timeout_ms, 500);
         };
@@ -623,7 +628,7 @@ fn controller_transport_selection_is_applied_in_both_directions() {
     });
 }
 #[test]
-fn transport_capabilities_reject_unsupported_rs_and_cdg() {
+fn transport_capabilities_reject_unsupported_rs_and_gcc() {
     let mut caps = available();
     let mut offer = request();
     offer.transport.downlink.fec = FecConfig::Rs {
@@ -637,7 +642,7 @@ fn transport_capabilities_reject_unsupported_rs_and_cdg() {
     caps.transport.rs = false;
     assert!(caps.select(&offer).is_err());
     offer.transport.downlink.fec = FecConfig::Off;
-    caps.transport.cdg = false;
+    caps.transport.gcc = false;
     assert!(caps.select(&offer).is_err());
     offer.transport.downlink.congestion = CongestionAlgorithm::Off;
     assert!(caps.select(&offer).is_ok());

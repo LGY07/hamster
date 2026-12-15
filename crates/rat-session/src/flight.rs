@@ -13,6 +13,20 @@ pub(crate) fn deserialize_ranges<'de, D: serde::Deserializer<'de>>(
     Ok(bounded.into_iter().collect())
 }
 
+/// At most 16 timestamps keep worst-case ACKs below the datagram MTU.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct Arrival {
+    pub sequence: u64,
+    pub received_us: u64,
+}
+pub(crate) type Arrivals = smallvec::SmallVec<[Arrival; 4]>;
+pub(crate) fn deserialize_arrivals<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Arrivals, D::Error> {
+    let bounded = arrayvec::ArrayVec::<Arrival, 16>::deserialize(d)?;
+    Ok(bounded.into_iter().collect())
+}
+
 pub(crate) const MAX_FLIGHT: usize = 8192;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) struct AckRange {
@@ -21,6 +35,7 @@ pub(crate) struct AckRange {
 }
 pub(crate) struct Received {
     pub ranges: AckRanges,
+    pub arrivals: VecDeque<Arrival>,
     pub largest_at: u64,
     pub dirty: bool,
     pub last_ack: u64,
@@ -29,6 +44,7 @@ impl Default for Received {
     fn default() -> Self {
         Self {
             ranges: AckRanges::new(),
+            arrivals: VecDeque::new(),
             largest_at: 0,
             dirty: false,
             last_ack: 0,
@@ -37,6 +53,14 @@ impl Default for Received {
 }
 impl Received {
     pub fn record(&mut self, sequence: u64, now: u64) {
+        if self
+            .ranges
+            .iter()
+            .any(|r| (r.first..=r.last).contains(&sequence))
+        {
+            self.dirty = true;
+            return;
+        }
         if self.ranges.last().is_none_or(|r| sequence > r.last) {
             self.largest_at = now;
         }
@@ -68,17 +92,29 @@ impl Received {
             let next = self.ranges.remove(index + 1);
             self.ranges[index].last = self.ranges[index].last.max(next.last);
         }
+        if self.arrivals.len() == MAX_FLIGHT {
+            self.arrivals.pop_front();
+        }
+        self.arrivals.push_back(Arrival {
+            sequence,
+            received_us: now,
+        });
         self.dirty = true;
     }
 }
+#[derive(Clone)]
 struct Sent {
     reliable: bool,
+    probe: Option<rat_gcc::probe::ProbeInfo>,
+    audio: bool,
     sequence: u64,
     at: u64,
     bytes: u64,
 }
 pub(crate) struct Flight {
     packets: VecDeque<Sent>,
+    awaiting_timing: VecDeque<Sent>,
+    expired_feedback: Vec<rat_gcc::PacketFeedback>,
     pub bytes: u64,
     pub reliable_bytes: u64,
     pub acked_reliable: u64,
@@ -90,15 +126,16 @@ pub(crate) struct Flight {
 pub(crate) struct Delivery {
     pub bytes: u64,
     pub rtt: Option<u64>,
-    pub newest_sent: u64,
+    pub feedback: Vec<rat_gcc::PacketFeedback>,
     pub lost: bool,
     pub lost_bytes: u64,
-    pub newest_lost_sent: u64,
 }
 impl Default for Flight {
     fn default() -> Self {
         Self {
             packets: VecDeque::with_capacity(MAX_FLIGHT),
+            awaiting_timing: VecDeque::new(),
+            expired_feedback: Vec::new(),
             bytes: 0,
             reliable_bytes: 0,
             acked_reliable: 0,
@@ -109,13 +146,51 @@ impl Default for Flight {
         }
     }
 }
+impl Sent {
+    fn feedback(
+        &self,
+        received: Option<u64>,
+        accepted: bool,
+        loss_report: bool,
+    ) -> rat_gcc::PacketFeedback {
+        rat_gcc::PacketFeedback {
+            sequence: self.sequence,
+            send_us: self.at as i64,
+            receive_us: received.map(|v| v as i64),
+            bytes: self.bytes,
+            prior_unacked: 0,
+            received: accepted,
+            loss_report,
+            audio: self.audio,
+            probe: self.probe,
+            ambiguous: false,
+        }
+    }
+}
 impl Flight {
+    pub fn metadata(
+        &mut self,
+        sequence: u64,
+        probe: Option<rat_gcc::probe::ProbeInfo>,
+        audio: bool,
+    ) {
+        if let Some(p) = self.packets.iter_mut().find(|p| p.sequence == sequence) {
+            p.probe = probe;
+            p.audio = audio;
+        }
+    }
+    pub fn take_expired_feedback(&mut self) -> Vec<rat_gcc::PacketFeedback> {
+        std::mem::take(&mut self.expired_feedback)
+    }
+
     pub fn can_send(&self, window: u64) -> bool {
         self.packets.len() < MAX_FLIGHT && self.bytes + 1248 <= window.max(2496)
     }
     pub fn sent(&mut self, sequence: u64, at: u64, bytes: u64) {
         self.packets.push_back(Sent {
             reliable: false,
+            probe: None,
+            audio: false,
             sequence,
             at,
             bytes,
@@ -154,10 +229,22 @@ impl Flight {
                 self.lost_packets += 1;
             }
             lost = Some(p.at);
+            self.expired_feedback.push(p.feedback(None, false, true));
         }
         lost
     }
+    #[cfg(test)]
     pub fn ack(&mut self, ranges: &[AckRange], delay: u64, now: u64, rtt: u64) -> Option<Delivery> {
+        self.ack_with_arrivals(ranges, delay, now, rtt, &[])
+    }
+    pub fn ack_with_arrivals(
+        &mut self,
+        ranges: &[AckRange],
+        delay: u64,
+        now: u64,
+        rtt: u64,
+        arrivals: &[Arrival],
+    ) -> Option<Delivery> {
         if ranges.is_empty() || ranges.len() > 32 || delay > 100_000 {
             return None;
         }
@@ -172,10 +259,9 @@ impl Flight {
         let mut result = Delivery {
             bytes: 0,
             rtt: None,
-            newest_sent: 0,
+            feedback: Vec::new(),
             lost: false,
             lost_bytes: 0,
-            newest_lost_sent: 0,
         };
         let mut range_index = 0;
         self.packets.retain(|p| {
@@ -196,7 +282,17 @@ impl Flight {
                     self.acked_packets += 1;
                 }
                 result.bytes += p.bytes;
-                result.newest_sent = result.newest_sent.max(p.at);
+                if let Ok(i) = arrivals.binary_search_by_key(&p.sequence, |a| a.sequence) {
+                    result
+                        .feedback
+                        .push(p.feedback(Some(arrivals[i].received_us), true, true));
+                } else {
+                    result.feedback.push(p.feedback(None, true, true));
+                    if self.awaiting_timing.len() == MAX_FLIGHT {
+                        self.awaiting_timing.pop_front();
+                    }
+                    self.awaiting_timing.push_back(p.clone());
+                }
                 if p.sequence == largest {
                     result.rtt = now
                         .checked_sub(p.at)
@@ -215,12 +311,27 @@ impl Flight {
                 }
                 result.lost = true;
                 result.lost_bytes += p.bytes;
-                result.newest_lost_sent = result.newest_lost_sent.max(p.at);
+                result.feedback.push(p.feedback(None, false, true));
+
                 false
             } else {
                 true
             }
         });
+        for arrival in arrivals {
+            if let Some(index) = self
+                .awaiting_timing
+                .iter()
+                .position(|p| p.sequence == arrival.sequence)
+            {
+                let p = self.awaiting_timing.remove(index).unwrap();
+                result
+                    .feedback
+                    .push(p.feedback(Some(arrival.received_us), true, false));
+            }
+        }
+        self.awaiting_timing
+            .retain(|p| now.saturating_sub(p.at) <= 5_000_000);
         self.last_ack = Some(self.last_ack.map_or(largest, |old| old.max(largest)));
         Some(result)
     }
@@ -229,6 +340,44 @@ impl Flight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_timestamps_release_flight_once_and_deliver_every_sample() {
+        let mut f = Flight::default();
+        for i in 0..64 {
+            f.sent(i, 1000 + i * 10, 1000);
+        }
+        let ranges = [AckRange { first: 0, last: 63 }];
+        let d = f
+            .ack_with_arrivals(&ranges, 0, 20_000, 20_000, &[])
+            .unwrap();
+        assert_eq!(d.bytes, 64_000);
+        assert_eq!(d.feedback.iter().filter(|p| p.loss_report).count(), 64);
+        assert_eq!(f.bytes, 0);
+        let mut samples = 0;
+        for batch in 0..4 {
+            let arrivals = (batch * 16..(batch + 1) * 16)
+                .map(|i| Arrival {
+                    sequence: i,
+                    received_us: 10_000 + i * 10,
+                })
+                .collect::<Vec<_>>();
+            let d = f
+                .ack_with_arrivals(&ranges, 0, 21_000, 20_000, &arrivals)
+                .unwrap();
+            assert_eq!(d.bytes, 0);
+            assert!(d.feedback.iter().all(|p| !p.loss_report && p.received));
+            samples += d.feedback.len();
+            assert!(
+                f.ack_with_arrivals(&ranges, 0, 22_000, 20_000, &arrivals)
+                    .unwrap()
+                    .feedback
+                    .is_empty()
+            );
+        }
+        assert_eq!(samples, 64);
+        assert!(f.awaiting_timing.is_empty());
+    }
     #[test]
     fn shared_budget_releases_reliable_bytes_on_ack_loss_cancel_and_expiry() {
         let mut f = Flight::default();

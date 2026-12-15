@@ -14,7 +14,7 @@ use crate::{
     security::{PacketCipher, Security},
 };
 use crate::{
-    congestion::{Cdg, CdgConfig},
+    congestion::{Gcc, GccConfig},
     flight::{Flight, Received},
     timing::Timing,
 };
@@ -177,8 +177,8 @@ pub(crate) struct SendState<C: PacketCipher> {
     flight: Flight,
     received_media: Received,
     timing: Timing,
-    cdg: Option<Cdg>,
-    cdg_parameters: crate::congestion::CdgParameters,
+    gcc: Option<Gcc>,
+    gcc_parameters: crate::congestion::GccParameters,
     pacer_at: Instant,
     last_probe_reply: Option<Instant>,
     cipher: C,
@@ -259,7 +259,7 @@ impl<C: PacketCipher> SendState<C> {
             sent_media_ack_datagrams: tx.sent_media_ack_datagrams,
             sent_media_ack_udp_bytes: tx.sent_media_ack_udp_bytes,
             timing: tx.timing.stats(),
-            cdg: tx.cdg.as_ref().map(Cdg::stats),
+            gcc: tx.gcc.as_ref().map(Gcc::stats),
             sent_datagrams: tx.sent,
             sent_media_bytes: tx.sent_media_bytes,
             sent_media_fragments: tx.sent_media_fragments,
@@ -292,20 +292,24 @@ impl<C: PacketCipher> SendAccess<C> for SharedSend<C> {
     }
 }
 impl<C: PacketCipher> SendState<C> {
-    pub(crate) fn enable_cdg(&mut self, config: CdgConfig) -> Result<()> {
+    pub(crate) fn enable_gcc(&mut self, config: GccConfig) -> Result<()> {
         let config = config.validate()?;
-        let seed = u64::from_le_bytes(self.sid[..8].try_into().expect("session id"));
-        self.cdg = Some(Cdg::with_parameters(
+        self.gcc = Some(Gcc::with_parameters(
             config,
-            self.cdg_parameters,
-            seed,
+            self.gcc_parameters,
             self.timing.now(),
         ));
         self.pacer_at = Instant::now();
         Ok(())
     }
     pub(crate) fn send_wait(&mut self, limit: Duration) -> Duration {
-        if !self.media_queue.has_work() && self.retry_index().is_none() {
+        if !self.media_queue.has_work()
+            && self.retry_index().is_none()
+            && !self
+                .gcc
+                .as_ref()
+                .is_some_and(|g| g.has_probe() || g.has_padding())
+        {
             return limit;
         }
         limit.min(
@@ -316,12 +320,12 @@ impl<C: PacketCipher> SendState<C> {
         )
     }
     pub(crate) fn pacing_deadline(&mut self) -> Option<Instant> {
-        if self.cdg.is_none() {
+        if self.gcc.is_none() {
             return self.fixed_bitrate_bps.map(|_| self.pacer_at);
         }
-        self.cdg.as_mut().map(|cdg| {
+        self.gcc.as_mut().map(|gcc| {
             if self.pacer_at > Instant::now() {
-                cdg.pacing_blocked(
+                gcc.pacing_blocked(
                     self.pacer_at
                         .saturating_duration_since(Instant::now())
                         .as_micros()
@@ -333,18 +337,19 @@ impl<C: PacketCipher> SendState<C> {
     }
     pub(crate) fn media_can_send(&mut self) -> bool {
         let now = self.timing.now();
-        if let Some(cdg) = &mut self.cdg {
-            if let Some(lost_sent) = self.flight.expire(now, cdg.stats().smoothed_rtt_us) {
-                cdg.loss(now, lost_sent);
-            }
-            let allowed = self.flight.can_send(cdg.stats().window_bytes);
+        if let Some(gcc) = &mut self.gcc {
+            self.flight.expire(now, gcc.stats().smoothed_rtt_us);
+            let expired = self.flight.take_expired_feedback();
+            gcc.expired(&expired, now, self.flight.bytes);
+            let allowed = self.flight.can_send(gcc.stats().window_bytes);
             if !allowed {
-                cdg.window_blocked();
+                gcc.window_blocked();
             }
             allowed
         } else {
             let rtt = self.timing.stats().rtt_us.unwrap_or(20_000);
             self.flight.expire(now, rtt);
+            drop(self.flight.take_expired_feedback());
             self.fixed_bitrate_bps.is_none_or(|rate| {
                 let window =
                     (rate.saturating_mul(rtt + 5000) / 8_000_000).clamp(4992, 4 * 1024 * 1024);
@@ -398,7 +403,17 @@ impl<C: PacketCipher> SendState<C> {
             .checked_add(1)
             .ok_or_else(|| Error::Protocol("media sequence exhausted".into()))?;
         media.protected = true;
-        media.group = if media.data_count() > 1 {
+        let quality = self.gcc.as_ref().map(Gcc::stats);
+        let repair_budget = crate::scheduling::policy(media.track, self.send_ttl)
+            .timeout
+            .as_micros() as u64;
+        let prefer_arq = quality.is_some_and(|q| {
+            q.acknowledged_bitrate_bps > 0
+                && q.smoothed_rtt_us.saturating_add(10_000) < repair_budget
+                && q.recovery_preference == crate::congestion::RecoveryPreference::Arq
+                && q.loss_ratio <= 0.03
+        });
+        media.group = if media.data_count() > 1 && !prefer_arq {
             self.fec_group_size
         } else {
             0
@@ -406,7 +421,15 @@ impl<C: PacketCipher> SendState<C> {
         media.parity_shards = if media.group == 0 {
             0
         } else {
-            self.fec_parity_shards
+            if quality.is_some_and(|q| {
+                q.recovery_preference == crate::congestion::RecoveryPreference::Arq
+                    && q.acknowledged_bitrate_bps > 0
+                    && q.smoothed_rtt_us.saturating_add(10_000) < repair_budget
+            }) {
+                self.fec_parity_shards.min(1)
+            } else {
+                self.fec_parity_shards
+            }
         };
         let now = Instant::now();
         self.media_cache.retain(|f| {
@@ -465,7 +488,7 @@ impl<C: PacketCipher> SendState<C> {
     ) -> Result<u64> {
         let mut media = EncodedMedia::new(packet)?;
         self.media_queue.can_push(&media)?;
-        if self.cdg.is_none() && self.fixed_bitrate_bps.is_none() {
+        if self.gcc.is_none() && self.fixed_bitrate_bps.is_none() {
             self.fixed_bitrate_bps = Some(u64::from(bitrate_kbps.max(1)) * 1000);
         }
         let id = self.reserve_protected(&mut media)?;
@@ -590,9 +613,14 @@ impl<C: PacketCipher> SendState<C> {
             *spare = packet;
         }
         if success {
-            if let Some(rate) = self.cdg.as_ref().map(Cdg::rate).or(self.fixed_bitrate_bps) {
+            if let Some(rate) = self
+                .gcc
+                .as_ref()
+                .map(Gcc::pacing_rate)
+                .or(self.fixed_bitrate_bps)
+            {
                 self.pacer_at = self.pacer_at.max(
-                    Instant::now() - crate::scheduling::pacing_slack(self.cdg.is_some(), rate),
+                    Instant::now() - crate::scheduling::pacing_slack(self.gcc.is_some(), rate),
                 ) + Duration::from_secs_f64(wire_bytes as f64 * 8.0 / rate as f64);
             }
             self.sent += 1;
@@ -871,12 +899,14 @@ pub(crate) async fn send_media_fragment<C: PacketCipher, U: UdpSocket, T: SendAc
             data_len,
             parity,
             repair: false,
+            audio: media.track != rat_core::protocol::Track::Video,
         },
     )
     .await
 }
 #[derive(Clone, Copy)]
 enum PacketKind {
+    Probe,
     Control {
         ack: bool,
         timing: bool,
@@ -886,6 +916,7 @@ enum PacketKind {
         data_len: usize,
         parity: bool,
         repair: bool,
+        audio: bool,
     },
 }
 /// The only authenticated socket submission path: flight registration, failure
@@ -901,13 +932,19 @@ async fn submit_packet<C: PacketCipher, U: UdpSocket, T: SendAccess<C>>(
     let wire_bytes = bytes as u64 + 48;
     let at = tx.view().timing.now();
     let reliable = matches!(kind, PacketKind::Control { reliable: true, .. });
-    let tracked = matches!(kind, PacketKind::Media { .. }) || reliable;
-    if tracked && (tx.view().cdg.is_some() || tx.view().fixed_bitrate_bps.is_some()) {
+    let tracked = matches!(kind, PacketKind::Media { .. } | PacketKind::Probe) || reliable;
+    if tracked && (tx.view().gcc.is_some() || tx.view().fixed_bitrate_bps.is_some()) {
         if reliable {
             tx.state().flight.sent_reliable(sequence, at, wire_bytes);
         } else {
             tx.state().flight.sent(sequence, at, wire_bytes);
         }
+        let probe = tx.view().gcc.as_ref().and_then(Gcc::probe_info);
+        tx.state().flight.metadata(
+            sequence,
+            probe,
+            matches!(kind, PacketKind::Media { audio: true, .. }),
+        );
     }
     let BufResult(result, packet) = socket.send(packet).await;
     tx.state().recycle(packet, result.is_ok());
@@ -916,10 +953,12 @@ async fn submit_packet<C: PacketCipher, U: UdpSocket, T: SendAccess<C>>(
     }
     result?;
     let mut state = tx.state();
-    if tracked && let Some(cdg) = &mut state.cdg {
-        cdg.sent(wire_bytes, at);
+    let outstanding = state.flight.bytes;
+    if tracked && let Some(gcc) = &mut state.gcc {
+        gcc.sent(wire_bytes, at, outstanding);
     }
     match kind {
+        PacketKind::Probe => {}
         PacketKind::Control { ack, timing, .. } => {
             if ack {
                 state.sent_media_ack_datagrams += 1;
@@ -933,8 +972,9 @@ async fn submit_packet<C: PacketCipher, U: UdpSocket, T: SendAccess<C>>(
             data_len,
             parity,
             repair,
+            ..
         } => {
-            // Parity and reliable traffic also contribute to shared CDG supply.
+            // Parity and reliable traffic also contribute to shared GCC supply.
             if parity {
                 state.sent_fec += 1;
             } else {
@@ -980,7 +1020,14 @@ pub(crate) async fn send_queued_media<C: PacketCipher, U: UdpSocket, T: SendAcce
         {
             return Ok(false);
         }
-        let Some(work) = state.media_queue.next(Instant::now()) else {
+        let quality = state.gcc.as_ref().map(Gcc::stats);
+        let preference = quality.map_or(Default::default(), |q| q.recovery_preference);
+        let repair_rtt =
+            quality.map_or(Duration::ZERO, |q| Duration::from_micros(q.smoothed_rtt_us));
+        let Some(work) = state
+            .media_queue
+            .next_with_policy(Instant::now(), preference, repair_rtt)
+        else {
             return Ok(false);
         };
         let (packet, kind) = match work {
@@ -995,6 +1042,7 @@ pub(crate) async fn send_queued_media<C: PacketCipher, U: UdpSocket, T: SendAcce
                         data_len,
                         parity,
                         repair: false,
+                        audio: lane != 0,
                     },
                 )
             }
@@ -1034,6 +1082,7 @@ pub(crate) async fn send_queued_media<C: PacketCipher, U: UdpSocket, T: SendAcce
                         data_len: data.len(),
                         parity: false,
                         repair: true,
+                        audio: h.track != rat_core::protocol::Track::Video,
                     },
                 )
             }
@@ -1231,8 +1280,8 @@ impl<S: Security, U: UdpSocket> Transport<S, U> {
                 flight: Flight::default(),
                 received_media: Received::default(),
                 timing: Timing::new(Instant::now()),
-                cdg: None,
-                cdg_parameters: Default::default(),
+                gcc: None,
+                gcc_parameters: Default::default(),
                 pacer_at: Instant::now(),
                 last_probe_reply: None,
                 cipher: tx,
@@ -1355,8 +1404,8 @@ impl<S: Security, U: UdpSocket> Transport<S, U> {
     }
 }
 impl<S: Security, U: UdpSocket, T: SendAccess<S::Cipher>> Transport<S, U, T> {
-    pub(crate) fn enable_cdg(&mut self, config: CdgConfig) -> Result<()> {
-        self.send.state().enable_cdg(config)
+    pub(crate) fn enable_gcc(&mut self, config: GccConfig) -> Result<()> {
+        self.send.state().enable_gcc(config)
     }
     pub(crate) fn apply_negotiated(
         &mut self,
@@ -1375,26 +1424,26 @@ impl<S: Security, U: UdpSocket, T: SendAccess<S::Cipher>> Transport<S, U, T> {
         self.stream.reassembly_timeout_ms = receive.reassembly_timeout_ms;
         self.stream.fec_group_size = group;
         self.stream.fec_parity_shards = parity.max(1);
-        self.stream.cdg = send.cdg;
+        self.stream.gcc = send.gcc;
         self.stream.transport = config;
         let mut tx = self.send.state();
         tx.send_ttl = Duration::from_millis(send.reassembly_timeout_ms);
         tx.fec_group_size = group;
         tx.fec_parity_shards = parity;
-        tx.cdg_parameters = send.cdg;
-        tx.cdg = None;
+        tx.gcc_parameters = send.gcc;
+        tx.gcc = None;
         tx.fixed_bitrate_bps = Some(if role == crate::protocol::Role::Host {
             u64::from(bitrate_kbps.max(1)) * 1000
         } else {
             2_000_000
         });
-        if send.congestion == CongestionAlgorithm::Cdg {
+        if send.congestion == CongestionAlgorithm::Gcc {
             let max = if role == crate::protocol::Role::Host {
                 u64::from(bitrate_kbps) * 1120 + 2_000_000
             } else {
                 2_000_000
             };
-            tx.enable_cdg(CdgConfig {
+            tx.enable_gcc(GccConfig {
                 min_bitrate_bps: max.min(256_000),
                 initial_bitrate_bps: max,
                 max_bitrate_bps: max,
@@ -1670,6 +1719,25 @@ impl<S: Security, U: UdpSocket, T: SendAccess<S::Cipher>> Transport<S, U, T> {
             .await?;
         }
         send_queued_media(&self.socket, &mut self.send).await?;
+        let probe_packet = {
+            let mut tx = self.send.state();
+            if !tx.media_queue.has_work()
+                && tx.pending.is_empty()
+                && tx
+                    .gcc
+                    .as_ref()
+                    .is_some_and(|g| g.padding_ready(tx.timing.now()))
+                && tx.media_can_send()
+                && tx.pacer_at <= Instant::now()
+            {
+                Some(tx.prepare(&Datagram::CongestionProbe { data: &[0; 900] })?)
+            } else {
+                None
+            }
+        };
+        if let Some(packet) = probe_packet {
+            submit_packet(&self.socket, &mut self.send, packet, PacketKind::Probe).await?;
+        }
         if self.recovery.waiting_keyframe
             && self.last_keyframe_request.is_none_or(|at| {
                 at.elapsed()
@@ -1687,40 +1755,62 @@ impl<S: Security, U: UdpSocket, T: SendAccess<S::Cipher>> Transport<S, U, T> {
             self.last_keyframe_request = Some(Instant::now());
         }
         self.ensure_alive()?;
-        let ack = {
-            let mut tx = self.send.state();
-            let now = tx.timing.now();
-            let received = &mut tx.received_media;
-            if (received.dirty
-                || (!received.ranges.is_empty()
-                    && now.saturating_sub(received.largest_at) < 200_000
-                    && now.saturating_sub(received.last_ack) >= 25_000))
-                && now.saturating_sub(received.last_ack) >= 5000
-            {
-                received.dirty = false;
-                received.last_ack = now;
-                Some((
-                    received.ranges.clone(),
-                    now.saturating_sub(received.largest_at),
-                ))
-            } else {
-                None
-            }
-        };
-        if let Some((ranges, delay_us)) = ack {
+        for batch in 0..16 {
+            let ack = {
+                let mut tx = self.send.state();
+                let now = tx.timing.now();
+                let received = &mut tx.received_media;
+                received.arrivals.retain(|a| {
+                    received
+                        .ranges
+                        .iter()
+                        .any(|r| (r.first..=r.last).contains(&a.sequence))
+                });
+                let due = received.dirty
+                    || !received.arrivals.is_empty()
+                    || (!received.ranges.is_empty()
+                        && now.saturating_sub(received.largest_at) < 200_000
+                        && now.saturating_sub(received.last_ack) >= 25_000);
+                if due && (batch > 0 || now.saturating_sub(received.last_ack) >= 5000) {
+                    let mut arrivals: crate::flight::Arrivals =
+                        received.arrivals.iter().take(16).copied().collect();
+                    arrivals.sort_unstable_by_key(|a| a.sequence);
+                    Some((
+                        received.ranges.clone(),
+                        now.saturating_sub(received.largest_at),
+                        arrivals,
+                    ))
+                } else {
+                    None
+                }
+            };
+            let Some((ranges, delay_us, arrivals)) = ack else {
+                break;
+            };
+            let count = arrivals.len();
             self.send_datagram(&Datagram::MediaAck {
                 ranges,
                 delay_us: delay_us.min(100_000),
+                arrivals,
             })
             .await?;
+            let mut tx = self.send.state();
+            for _ in 0..count {
+                tx.received_media.arrivals.pop_front();
+            }
+            tx.received_media.dirty = false;
+            tx.received_media.last_ack = tx.timing.now();
+            if tx.received_media.arrivals.is_empty() {
+                break;
+            }
         }
         let probe = {
             let mut tx = self.send.state();
             let now = tx.timing.now();
-            if let Some(cdg) = &mut tx.cdg {
-                cdg.tick(now);
+            if let Some(gcc) = &mut tx.gcc {
+                gcc.tick(now);
             }
-            let active = tx.cdg.is_some();
+            let active = tx.gcc.is_some();
             tx.timing.probe(active)
         };
         if let Some(sent_us) = probe {
@@ -1850,7 +1940,7 @@ impl<S: Security, U: UdpSocket, T: SendAccess<S::Cipher>> Transport<S, U, T> {
                 let mut tx = self.send.state();
                 let _ = tx
                     .timing
-                    .reply(sent_us, peer_received_us, replied_us, received_us); // Media ACKs drive CDG; probes only synchronize clocks.
+                    .reply(sent_us, peer_received_us, replied_us, received_us); // Media ACKs drive GCC; probes only synchronize clocks.
             }
             Datagram::Ack { channel, id } => {
                 let mut tx = self.send.state();
@@ -1965,26 +2055,46 @@ impl<S: Security, U: UdpSocket, T: SendAccess<S::Cipher>> Transport<S, U, T> {
                     }
                 }
             }
-            Datagram::MediaAck { ranges, delay_us } => {
+            Datagram::CongestionProbe { data } => {
+                if data.len() > CHUNK {
+                    return Err(Error::Protocol("oversized congestion probe".into()));
+                }
+                self.send
+                    .state()
+                    .received_media
+                    .record(sequence, received_us);
+            }
+            Datagram::MediaAck {
+                ranges,
+                delay_us,
+                arrivals,
+            } => {
                 let mut tx = self.send.state();
                 if ranges.last().is_some_and(|range| range.last >= tx.counter) {
                     return Err(Error::Protocol("acknowledges unsent media".into()));
                 }
                 let now = tx.timing.now();
                 let rtt = tx
-                    .cdg
+                    .gcc
                     .as_ref()
                     .map_or(20_000, |c| c.stats().smoothed_rtt_us);
-                if let Some(delivery) = tx.flight.ack(&ranges, delay_us, now, rtt) {
-                    if let Some(cdg) = &mut tx.cdg {
-                        cdg.delivery_loss(
-                            delivery.bytes,
-                            delivery.lost_bytes,
-                            delivery.rtt,
-                            delivery.newest_lost_sent,
-                            now,
-                        );
-                        cdg.media_ack(delivery.bytes, delivery.rtt, delivery.newest_sent, now);
+                if arrivals.windows(2).any(|w| w[0].sequence >= w[1].sequence)
+                    || arrivals.iter().any(|a| {
+                        a.received_us > i64::MAX as u64
+                            || !ranges
+                                .iter()
+                                .any(|r| (r.first..=r.last).contains(&a.sequence))
+                    })
+                {
+                    return Err(Error::Protocol("invalid GCC arrival feedback".into()));
+                }
+                if let Some(delivery) = tx
+                    .flight
+                    .ack_with_arrivals(&ranges, delay_us, now, rtt, &arrivals)
+                {
+                    let outstanding = tx.flight.bytes;
+                    if let Some(gcc) = &mut tx.gcc {
+                        gcc.feedback(&delivery, now, outstanding);
                     }
                 } else {
                     return Err(Error::Protocol("invalid media ACK ranges".into()));
@@ -2002,8 +2112,10 @@ impl<S: Security, U: UdpSocket, T: SendAccess<S::Cipher>> Transport<S, U, T> {
             } => {
                 if let Some(expected) = self.receive_fec {
                     let selected = expected.shards();
-                    if (group, parity_shards) != selected
-                        && !(total as usize <= CHUNK && group == 0 && parity_shards == 0 && !parity)
+                    if !((group == 0 && parity_shards == 0 && !parity)
+                        || (selected.0 != 0
+                            && group == selected.0
+                            && (1..=selected.1).contains(&parity_shards)))
                     {
                         return Err(Error::Protocol(
                             "media FEC differs from negotiated policy".into(),

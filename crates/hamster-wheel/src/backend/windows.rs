@@ -1,39 +1,42 @@
 use super::PlatformBackend;
 use crate::{Error, Result};
-pub use hamster_capture::windows::select_capture_gpu;
 use hamster_capture::{
     PrivacyControl,
     windows::{WindowsCapture, desktop},
 };
 use hamster_device::{DeviceBackend, TimedInput, windows::WindowsDevice};
-use rat_backend::windows_gpu::WindowsGpu;
 use rat_core::backend::HostBackend;
 use rat_core::protocol::*;
+use std::sync::{Arc, atomic::AtomicU64};
 
 pub struct WindowsBackend {
-    gpu: Option<WindowsGpu>,
+    generation: Arc<AtomicU64>,
     input: Option<WindowsDevice>,
     input_desktop: Option<desktop::Desktop>,
     original_desktop: usize,
     touchscreen: bool,
     usb: Option<hamster_device::usbip::UsbIpBridge>,
+    hid_keyboard: bool,
     privacy: Option<hamster_capture::privacy_windows::Privacy>,
 }
 impl WindowsBackend {
-    pub fn new(gpu: Option<WindowsGpu>) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let input = WindowsDevice::new().unwrap_or_else(|error| {
             tracing::warn!(%error, "synthetic touch unavailable; retaining keyboard and mouse support");
             WindowsDevice::default()
         });
         let touchscreen = input.capabilities().touchscreen;
         drop(input);
+        let usb = hamster_device::usbip::UsbIpBridge::system()?;
+        let hid_keyboard = usb.as_ref().is_some_and(|bridge| bridge.has_keyboard());
         Ok(Self {
-            gpu,
+            generation: Arc::new(AtomicU64::new(0)),
             input: None,
             input_desktop: None,
             original_desktop: 0,
             touchscreen,
-            usb: hamster_device::usbip::UsbIpBridge::system()?,
+            usb,
+            hid_keyboard,
             privacy: match hamster_capture::privacy_windows::Privacy::new() {
                 Ok(privacy) => Some(privacy),
                 Err(error) => {
@@ -78,6 +81,16 @@ impl WindowsBackend {
             // The triggering event may have been queued for the previous desktop.
             return Ok(());
         }
+        if self.hid_keyboard
+            && let InputEvent::Key { usage, pressed } = *event
+        {
+            return self
+                .usb
+                .as_mut()
+                .expect("HID keyboard bridge")
+                .set_keyboard_key(usage, pressed)
+                .map_err(Error::Io);
+        }
         if !self
             .input
             .as_ref()
@@ -93,6 +106,11 @@ impl WindowsBackend {
         self.input.as_mut().expect("input initialized").apply(event)
     }
     fn release_input_state(&mut self) -> Result<()> {
+        if self.hid_keyboard
+            && let Some(usb) = &mut self.usb
+        {
+            usb.release_keyboard();
+        }
         self.input
             .as_mut()
             .map_or(Ok(()), WindowsDevice::release_all)
@@ -112,27 +130,35 @@ impl PlatformBackend for WindowsBackend {
         hamster_capture::audio::start(format, epoch).await
     }
     fn capture_source(&self) -> Self::Capture {
-        WindowsCapture::new(self.gpu.clone())
+        WindowsCapture::dynamic(self.generation.clone())
     }
-    fn video_backend<C: rat_backend::codec::FfmpegVideoCodec>(
-        &self,
-    ) -> rat_backend::codec::FfmpegVideo<C> {
-        let backend = rat_backend::codec::FfmpegVideo::new();
-        match &self.gpu {
-            Some(gpu) => backend.hardware_gpu(gpu.clone()),
-            None => backend,
-        }
-    }
-    async fn pyro_backend(&self) -> Result<rat_backend::codec::PyroWave> {
-        match &self.gpu {
-            Some(gpu) => {
-                rat_backend::codec::PyroWave::builder()
-                    .hardware_gpu(gpu)
-                    .build()
-                    .await
-            }
-            None => rat_backend::codec::PyroWave::new().await,
-        }
+    type Video = super::recovery::RecoveringVideo<super::HostVideo>;
+    async fn video_codecs(&self) -> Result<Self::Video> {
+        let factory = Arc::new(|| {
+            use rat_backend::codec::{FfmpegVideo, PyroWave};
+            use rat_core::codec::Backends;
+            let gpu = hamster_capture::windows::select_capture_gpu()?;
+            let hevc = FfmpegVideo::new();
+            let av1 = FfmpegVideo::new();
+            let (hevc, av1, pyro) = match gpu {
+                Some(gpu) => (
+                    hevc.hardware_gpu(gpu.clone()),
+                    av1.hardware_gpu(gpu.clone()),
+                    futures_lite::future::block_on(PyroWave::builder().hardware_gpu(&gpu).build())?,
+                ),
+                None => (hevc, av1, futures_lite::future::block_on(PyroWave::new())?),
+            };
+            Ok(Backends(Backends(hevc, av1), pyro))
+        });
+        let build = factory.clone();
+        let initial = crate::worker_task(move || build())
+            .await
+            .map_err(|_| Error::Backend("video factory worker failed".into()))??;
+        Ok(super::recovery::RecoveringVideo::new(
+            initial,
+            factory,
+            self.generation.clone(),
+        ))
     }
 }
 impl HostBackend for WindowsBackend {

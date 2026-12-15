@@ -1,6 +1,6 @@
 //! Transport counters and peer feedback snapshots.
 use super::TimingStats;
-use crate::congestion::CdgStats;
+use crate::congestion::GccStats;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
@@ -13,8 +13,8 @@ pub struct Stats {
     pub sent_media_ack_datagrams: u64,
     pub sent_media_ack_udp_bytes: u64,
     pub timing: TimingStats,
-    /// Present only when this sender explicitly enables CDG.
-    pub cdg: Option<CdgStats>,
+    /// Present only when this sender explicitly enables GCC.
+    pub gcc: Option<GccStats>,
     /// Successfully transmitted datagrams.
     pub sent_datagrams: u64,
     /// Encoded media payload bytes successfully transmitted.

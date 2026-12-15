@@ -22,6 +22,7 @@ test-compio = ["rat-backend/compio"]
 test-ffmpeg = ["rat-backend/ffmpeg"]
 
 [dependencies]
+rat-gcc = { path = "../rat-gcc" }
 blocking.workspace = true
 smallvec = { workspace = true, features = ["serde"] }
 arrayvec = { workspace = true, features = ["serde"] }

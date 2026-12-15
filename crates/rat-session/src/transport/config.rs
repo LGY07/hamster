@@ -12,7 +12,7 @@ pub struct StreamConfig {
     pub fec_parity_shards: u8,
     pub transport: crate::protocol::TransportConfig,
     pub transport_capabilities: crate::protocol::TransportCapabilities,
-    pub cdg: crate::congestion::CdgParameters,
+    pub gcc: crate::congestion::GccParameters,
 }
 impl Default for StreamConfig {
     fn default() -> Self {
@@ -22,7 +22,7 @@ impl Default for StreamConfig {
             fec_parity_shards: 2,
             transport: Default::default(),
             transport_capabilities: Default::default(),
-            cdg: Default::default(),
+            gcc: Default::default(),
         }
     }
 }
@@ -41,14 +41,14 @@ impl StreamConfig {
         }
         self.transport_capabilities.validate()?;
         self.transport.validate()?;
-        self.cdg.validate()
+        self.gcc.validate()
     }
     pub(crate) fn apply<S: Security, U: UdpSocket, T: SendAccess<S::Cipher>>(
         &self,
         transport: &mut Transport<S, U, T>,
     ) {
         transport.stream = *self;
-        transport.send.state().cdg_parameters = self.cdg;
+        transport.send.state().gcc_parameters = self.gcc;
         transport.send.state().fec_group_size = self.fec_group_size;
         transport.send.state().fec_parity_shards = self.fec_parity_shards;
     }

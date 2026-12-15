@@ -1,4 +1,4 @@
-//! Capture chooses one adapter at startup; hardware codecs prefer it.
+//! Enumerate current output topology and choose a matching capture adapter.
 use crate::{Error, Result};
 use rat_backend::windows_gpu::WindowsGpu;
 use windows::Win32::Graphics::Dxgi::*;
@@ -18,12 +18,28 @@ pub fn select_capture_gpu() -> Result<Option<WindowsGpu>> {
     Ok(gpu)
 }
 
-fn desktop_gpu() -> Result<Option<WindowsGpu>> {
-    let result = (|| -> windows::core::Result<Option<u64>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Topology {
+    outputs: Vec<(u64, [i32; 4], [u16; 32], i32)>,
+}
+impl Topology {
+    pub(super) fn single_adapter(&self) -> Option<u64> {
+        let first = self.outputs.first()?.0;
+        self.outputs
+            .iter()
+            .all(|output| output.0 == first)
+            .then_some(first)
+    }
+    pub(super) fn has_outputs(&self) -> bool {
+        !self.outputs.is_empty()
+    }
+}
+pub(super) fn topology() -> Result<Topology> {
+    let result = (|| -> windows::core::Result<Topology> {
         // SAFETY: Read-only enumeration; interfaces own all returned references.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-            let mut selected = None;
+            let mut outputs = Vec::new();
             for index in 0.. {
                 let adapter = match factory.EnumAdapters1(index) {
                     Ok(adapter) => adapter,
@@ -39,19 +55,33 @@ fn desktop_gpu() -> Result<Option<WindowsGpu>> {
                         Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
                         Err(e) => return Err(e),
                     };
-                    if output.GetDesc()?.AttachedToDesktop.as_bool() {
-                        if selected.is_some_and(|previous| previous != luid) {
-                            return Ok(None);
-                        }
-                        selected = Some(luid);
+                    let desc = output.GetDesc()?;
+                    if desc.AttachedToDesktop.as_bool() {
+                        let rect = desc.DesktopCoordinates;
+                        outputs.push((
+                            luid,
+                            [rect.left, rect.top, rect.right, rect.bottom],
+                            desc.DeviceName,
+                            desc.Rotation.0,
+                        ));
                     }
                 }
             }
-            Ok(selected)
+            outputs.sort_unstable();
+            Ok(Topology { outputs })
         }
-    })()
-    .map_err(|e| Error::Backend(format!("capture GPU enumeration failed: {e}")))?;
-    result.map(WindowsGpu::from_luid).transpose()
+    })();
+    result.map_err(|error| {
+        Error::Io(std::io::Error::other(format!(
+            "display topology temporarily unavailable: {error}"
+        )))
+    })
+}
+fn desktop_gpu() -> Result<Option<WindowsGpu>> {
+    topology()?
+        .single_adapter()
+        .map(WindowsGpu::from_luid)
+        .transpose()
 }
 
 pub(super) fn validate_capture_gpu(gpu: &WindowsGpu) -> Result<()> {
@@ -76,6 +106,27 @@ mod tests {
         protocol::VideoFormat,
     };
 
+    #[test]
+    fn topology_detects_same_size_rerouting_multi_gpu_and_disconnect() {
+        let output = |gpu, x| (gpu, [x, 0, x + 1920, 1080], [0; 32], 1);
+        let original = Topology {
+            outputs: vec![output(1, 0)],
+        };
+        let switched = Topology {
+            outputs: vec![output(2, 0)],
+        };
+        assert_ne!(original, switched);
+        assert_eq!(original.single_adapter(), Some(1));
+        assert_eq!(switched.single_adapter(), Some(2));
+        let multi = Topology {
+            outputs: vec![output(1, 0), output(2, 1920)],
+        };
+        assert_eq!(multi.single_adapter(), None);
+        assert!(multi.has_outputs());
+        let unplugged = Topology { outputs: vec![] };
+        assert!(!unplugged.has_outputs());
+        assert_eq!(unplugged.single_adapter(), None);
+    }
     #[test]
     #[ignore = "requires an interactive desktop and HEVC encoding on its GPU"]
     fn capture_gpu_pins_hevc_and_pyro() {

@@ -139,6 +139,8 @@ pub(crate) enum Datagram<'a> {
         #[serde(deserialize_with = "crate::flight::deserialize_ranges")]
         ranges: crate::flight::AckRanges,
         delay_us: u64,
+        #[serde(deserialize_with = "crate::flight::deserialize_arrivals")]
+        arrivals: crate::flight::Arrivals,
     },
     ProtectedMedia {
         track: crate::protocol::Track,
@@ -156,5 +158,9 @@ pub(crate) enum Datagram<'a> {
         frame: u64,
         missing: Vec<u32>,
         remaining_ms: u64,
+    },
+    CongestionProbe {
+        #[serde(borrow)]
+        data: &'a [u8],
     },
 }

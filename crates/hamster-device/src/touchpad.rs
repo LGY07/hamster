@@ -17,7 +17,7 @@ impl Touchpad {
         device: DeviceId,
         changes: &[TouchContact],
     ) -> Result<(Self, Option<InputEvent>)> {
-        let (contacts, _) = self.contacts.plan(device, changes)?;
+        let (contacts, _) = self.contacts.plan_after_reset(device, changes)?;
         let before: Vec<_> = self
             .contacts
             .slots
@@ -115,7 +115,7 @@ mod tests {
         assert_eq!(event, None);
     }
     #[test]
-    fn fractional_motion_accumulates_and_invalid_transition_is_rejected() {
+    fn fractional_motion_accumulates_and_orphan_tail_is_ignored() {
         let (pad, _) = Touchpad::default()
             .plan(DeviceId(1), &[c(1, Down, 0, 0)])
             .unwrap();
@@ -123,6 +123,8 @@ mod tests {
         assert_eq!(event, None);
         let (_, event) = pad.plan(DeviceId(1), &[c(1, Move, 32, 0)]).unwrap();
         assert_eq!(event, Some(InputEvent::MouseMove { dx: 1, dy: 0 }));
-        assert!(pad.plan(DeviceId(2), &[c(1, Move, 32, 0)]).is_err());
+        let (_, event) = pad.plan(DeviceId(2), &[c(1, Move, 32, 0)]).unwrap();
+        assert_eq!(event, None);
+        assert!(pad.plan(DeviceId(1), &[c(1, Down, 32, 0)]).is_err());
     }
 }

@@ -2,7 +2,7 @@
 
 默认开启 `ffmpeg-static` feature，使用预先安装的 FFmpeg 静态库（包括所需传递依赖），不自动从源码构建 FFmpeg。Linux 动态链接使用 `cargo build -p hamster-wheel --no-default-features --features wayland`；Windows 动态链接使用 `cargo build -p hamster-wheel --no-default-features --features windows`。静态链接仅针对 FFmpeg，不代表整个程序完全静态链接；开发库和运行时 DLL 的要求适用于动态链接构建。
 
-当前配置仅包含 daemon 和 token，不接受 stream 或 backend 小节；旧配置需删除这些小节。CDG、带宽探测、FEC 与帧组装参数由主控端按方向选择，wheel 声明内置实现支持的能力并验证请求，不提供 TOML 策略或能力上限覆盖。生成配置的 daemon.name 优先使用有效本机 hostname，读取失败或名称不合法时回退 wheel。Windows/Linux 后端按平台自动选择。
+当前配置仅包含 daemon 和 token，不接受 stream 或 backend 小节；旧配置需删除这些小节。GCC、带宽探测、FEC 与帧组装参数由主控端按方向选择，wheel 声明内置实现支持的能力并验证请求，不提供 TOML 策略或能力上限覆盖。生成配置的 daemon.name 优先使用有效本机 hostname，读取失败或名称不合法时回退 wheel。Windows/Linux 后端按平台自动选择。
 
 Linux 视频捕获使用 ashpd ScreenCast Portal + PipeWire 链接库；监听前通过桌面授权界面选择一个显示器，不再运行 grim。每次重新监听会重新授权，不保存恢复令牌。需要 xdg-desktop-portal、对应桌面 portal backend、PipeWire 及用户 D-Bus 会话。构建需要 PipeWire/SPA 开发包、pkg-config 和 libclang。当前只接收 CPU 映射 BGRA/RGBA，使用最新帧队列并复用静态画面，不支持 DMA-BUF 或多显示器拼接。拆分前曾通过 Linux x86_64 目标 all-targets 检查；本次 hamster-capture 拆分因本机缺少 Linux FFmpeg/sysroot 未完成交叉检查，未验证最终链接或实机采集。
 
@@ -29,7 +29,7 @@ UDP 绑定后自动发布 `_ratstream._udp.local.` mDNS 服务。收到本机 mD
 
 Windows 采集以线程级每显示器 DPI 感知读取虚拟桌面的物理坐标，支持负坐标显示器布局，并把当前可见鼠标光标按热点绘入画面。采集完成或失败后恢复阻塞工作线程的 DPI 上下文，不修改整个进程的 DPI 设置。
 
-Windows 启动时按活动桌面确定采集显卡并固定其 LUID；HEVC/AV1 和 PyroWave 优先使用该卡，初始化失败后由 FFmpeg/wgpu 自动尝试其他硬件，Auto 最后可回退软件。HardwareOnly 允许其他 GPU，但禁止软件；Software 跳过硬件。桌面跨多张显卡时编码自动选卡，不强制 CPU；桌面换卡仍需重启采集。Intel AV1 不可用时可以回退 NVIDIA NVENC，具体取决于硬件和 FFmpeg 构建。当前仍有 GPU 读回、CPU 转换和编码上传，同卡优先不代表零拷贝。
+Windows 会话内每 500 ms 检查活动输出的 GPU LUID、显示器名称、坐标及旋转，变化时释放旧采集资源并按新拓扑重建；显示器暂时消失或枚举失败时供应黑帧并继续探测。HEVC/AV1 和 PyroWave 优先使用当前输出显卡，初始化失败后由 FFmpeg/wgpu 自动尝试其他硬件，Auto 最后可回退软件。HardwareOnly 允许其他 GPU，但禁止软件；Software 跳过硬件。桌面跨多张显卡时捕获可回退 GDI 虚拟桌面，编码自动选卡，不强制 CPU。拓扑变化或运行中编码设备 Backend/Io 错误会触发编码器重建；失败后每秒重试，连续恢复超过 10 秒无有效输出则结束会话。恢复保持协商编码、尺寸、帧率和当前码率，并等待新关键帧才继续发送，期间网络、音频、输入任务继续运行。此截止时间限制重试调度，不能中断卡死的驱动调用。配置/协议错误不作为设备恢复吞掉。Intel AV1 不可用时可以回退 NVIDIA NVENC，具体取决于硬件和 FFmpeg 构建。当前仍有 GPU 读回、CPU 转换和编码上传，同卡优先不代表零拷贝。GPU/显示器恢复已通过合成状态机回归，尚未实测 Advanced Optimus/MUX、热插拔或游戏完整切换，不保证切换零黑帧或无停顿。
 
 真实 Windows 桌面采集测试默认忽略；在已登录桌面会话中运行 cargo test -p hamster-capture --features windows desktop_capture_uses_physical_pixels_and_restores_thread_dpi -- --ignored。测试连续采集三帧并检查线程 DPI 恢复，不写入截图文件，也不注入输入。
 
@@ -70,10 +70,12 @@ Windows 在配置文件名后追加 `.service.log` 和 `.agent.log` 保存管理
 
 配置文件缺失时，默认运行、config check 和 service install 会报告实际查找的绝对路径，并提示使用 config generate 或 --config；不会自动生成凭据。读取权限不足或文件不是 UTF-8 时有专门说明。
 
-直接启动仍在前台监听和采集，不自动提权或安装服务；启动前检查身份，普通用户/管理员只具备普通桌面能力，安全桌面需要 LocalSystem 且处于目标非零 Session。隐私使用独立 Default 桌面遮罩线程，纯黑背景且排除采集；通过自身标准窗口过程处理 SC_MONITORPOWER，尽力请求显示器休眠，被输入唤醒后仍保留遮罩。Windows 不提供该消息已实际关闭硬件的保证，需手测；不循环强制关屏。
+直接启动仍在前台监听和采集，不自动提权或安装服务；启动前检查身份，普通用户/管理员只具备普通桌面能力，安全桌面需要 LocalSystem 且处于目标非零 Session。隐私使用独立 Default 桌面遮罩线程，纯黑背景且排除采集；遮罩及静音事务成功后，通过自有窗口发送 SC_MONITORPOWER 请求显示器休眠；取消或清理时请求亮屏。输入可能唤醒显示器，唤醒后保留黑色遮罩，不逐次输入强制关屏。消息成功返回不代表物理关屏已验证；SC_MONITORPOWER 本身不请求锁屏，不修改 Windows 密码、电源方案或锁屏策略。首次成功隐私请求开启黑屏时，断连清理仍按既有策略请求锁屏。
 
 USB 使用独立可靠序号、ACK 和有序交付，与控制/输入及媒体共用网络预算和限速；USB 包丢失不再成为键鼠消息的排序屏障。Reliable/Ack 线格式已增加通道字段，开发期版本仍为 1，主控端与 wheel 必须同步更新。共享预算耗尽和可靠超时仍可能影响整个会话，不提供 USB 设备间独立通道。
 
-Android 打开侧栏会释放输入捕获并发送 ReleaseAll。Windows SendInput 被拒绝或无错误码失败时，记录当前桌面输入不可用并保持媒体会话；合成触摸权限被拒绝时，仅停用该桌面的合成触摸能力并清理触点，继续尝试释放键鼠，保持媒体会话；其他 I/O 错误仍会终止会话并记录具体操作。切换桌面后重新建立输入设备。
+Android 打开侧栏会释放输入捕获并发送 ReleaseAll。Windows 检测到 usbip-win2 驱动和客户端时，用本地合成 USB HID 键盘保持键态，由 Windows 键盘栈执行系统按键重复；未检测到时键盘回退到 SendInput。SendInput 被拒绝或无错误码失败时，记录当前桌面输入不可用并保持媒体会话；合成触摸权限被拒绝时，仅停用该桌面的合成触摸能力并清理触点，继续尝试释放键鼠，保持媒体会话；其他 I/O 错误仍会终止会话并记录具体操作。切换桌面后重新建立输入设备。
 
 通用阻塞任务统一提交 workspace 的 blocking 线程池。wheel::runtime 关闭 compio 内置阻塞池，仅运行 UDP 与定时器；不要在其中使用 compio 文件、DNS 或 Asyncify。需要固定线程持有平台资源的工作线程独立管理；编码和设备工作任务仍保留退出等待与错误回传。
+
+GCC 核心算法由 [rat-gcc](../rat-gcc/README.md) 提供，固定上游版本及验证边界见其说明。认证逐包到达反馈驱动时延/吞吐/丢包与探测；恢复调度按 RTT 和帧剩余期限优先 ARQ 或协商上限内的 RS。开发期 VERSION 仍为 1，但 GCC 参数、MediaAck 时间戳与探测报文线格式已变化，主机与客户端须同步更新。Android 已保存 CDG 设置仅在本地迁移共享参数，旧主机不兼容。

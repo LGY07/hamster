@@ -2244,6 +2244,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rat-gcc"
+version = "0.1.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "rat-session"
 version = "0.1.0"
 dependencies = [
@@ -2257,6 +2264,7 @@ dependencies = [
  "postcard",
  "rat-backend",
  "rat-core",
+ "rat-gcc",
  "reed-solomon-erasure",
  "serde",
  "smallvec",

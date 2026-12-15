@@ -383,3 +383,80 @@ fn pinned_nvidia_hevc_av1_roundtrip() {
     check::<Hevc>(&gpu);
     check::<NvAv1>(&gpu);
 }
+
+#[test]
+#[ignore = "background Intel QSV diagnostic; consumes encoder resources but does not capture the desktop"]
+fn qsv_device_size_timing_and_keyframe_bursts() {
+    struct IntelHevc;
+    impl FfmpegVideoCodec for IntelHevc {
+        const CODEC: VideoCodec = VideoCodec::Hevc;
+        const ID: ffmpeg_next::codec::Id = ffmpeg_next::codec::Id::HEVC;
+        const HARDWARE_ENCODERS: &'static [&'static str] = &["hevc_qsv"];
+        const SOFTWARE_ENCODERS: &'static [&'static str] = &[];
+    }
+    let format = VideoFormat {
+        codec: VideoCodec::Hevc,
+        width: 2944,
+        height: 1840,
+        fps: 60,
+        bitrate_kbps: 20_000,
+    };
+    let mut encoder =
+        FfmpegEncoder::<IntelHevc>::new(format.clone(), FfmpegAcceleration::HardwareOnly).unwrap();
+    let mut decoder =
+        FfmpegDecoder::<IntelHevc>::new(format.clone(), FfmpegAcceleration::Software).unwrap();
+    let mut decoded = 0;
+    let mut pixels = vec![0u8; format.width as usize * format.height as usize * 3];
+    let mut elapsed = std::time::Duration::ZERO;
+    let mut largest = 0;
+    let mut total = 0;
+    let mut count = 0;
+    for index in 0..72u64 {
+        // Repeatable spatial detail and a moving edge; no desktop or user content.
+        for (offset, pixel) in pixels.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let x = offset % format.width as usize;
+            let y = offset / format.width as usize;
+            pixel[0] = ((x / 8 + y / 8) * 17) as u8;
+            pixel[1] = (x ^ y) as u8;
+            pixel[2] = if x < index as usize * 40 { 220 } else { 30 };
+        }
+        if index == 36 {
+            encoder.request_keyframe().unwrap();
+        }
+        if index == 48 {
+            assert!(encoder.set_bitrate(10_000).unwrap());
+        }
+        if index == 60 {
+            assert!(encoder.set_bitrate(20_000).unwrap());
+        }
+        let started = std::time::Instant::now();
+        let packets = encoder
+            .encode(RawVideoFrame {
+                timestamp_us: index * 1_000_000 / 60,
+                rgb24: &pixels,
+            })
+            .unwrap();
+        elapsed += started.elapsed();
+        for packet in packets {
+            assert!(packet.timestamp_us.abs_diff(index * 1_000_000 / 60) <= 6);
+            for frame in decoder.decode(&packet).unwrap() {
+                assert_eq!((frame.width, frame.height), (format.width, format.height));
+                decoded += 1;
+            }
+            largest = largest.max(packet.data.len());
+            total += packet.data.len();
+            count += 1;
+        }
+    }
+    for packet in encoder.flush().unwrap() {
+        decoded += decoder.decode(&packet).unwrap().len();
+        count += 1;
+    }
+    decoded += decoder.flush().unwrap().len();
+    assert_eq!(decoded, 72);
+    assert_eq!(count, 72);
+    eprintln!(
+        "QSV_DIAGNOSTIC encode_mean_ms={:.3} largest_bytes={largest} total_bytes={total}",
+        elapsed.as_secs_f64() * 1000.0 / 72.0
+    );
+}

@@ -43,7 +43,7 @@ data class ConnectionSettings(
                 strictPreset = json.optBoolean("strict_preset", false),
                 advanced = json.optJSONObject("transport")?.let(TransportSettings::fromJson)
                     ?: TransportSettings.legacy(AdvancedStreamSettings.fromJson((json.optJSONObject("stream") ?: JSONObject()).apply {
-                        put("cdg_enabled", json.optBoolean("cdg_enabled", false))
+                        put("gcc_enabled", json.optBoolean("gcc_enabled", json.optBoolean("cdg_enabled", false)))
                     })),
                 sampleRate = json.optInt("sample_rate", 48000), channels = json.optInt("channels", 2),
                 keyboard = permissions?.optBoolean("keyboard", true) ?: true,

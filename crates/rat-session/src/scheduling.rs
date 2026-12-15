@@ -52,6 +52,8 @@ pub(crate) struct MediaQueue {
     repair_cursor: usize,
     quantum: usize,
     repair_turn: bool,
+    originals_since_repair: u32,
+    repairs_since_original: u32,
     pub busy: bool,
     bytes: usize,
 }
@@ -64,6 +66,8 @@ impl Default for MediaQueue {
             repair_cursor: 1,
             quantum: 0,
             repair_turn: false,
+            originals_since_repair: 0,
+            repairs_since_original: 0,
             busy: false,
             bytes: 0,
         }
@@ -108,23 +112,39 @@ impl MediaQueue {
             queue.push_back(repair);
         }
     }
+    #[cfg(test)]
     pub fn next(&mut self, now: Instant) -> Option<Work> {
+        self.next_with_policy(now, Default::default(), Duration::ZERO)
+    }
+    pub fn next_with_policy(
+        &mut self,
+        now: Instant,
+        preference: crate::congestion::RecoveryPreference,
+        rtt: Duration,
+    ) -> Option<Work> {
         if self.busy {
             return None;
         }
         let originals = self.lanes.iter().any(|q| !q.is_empty());
-        if self.repair_turn || !originals {
+        let repair_turn = match preference {
+            crate::congestion::RecoveryPreference::Arq => self.repairs_since_original < 2,
+            crate::congestion::RecoveryPreference::Fec => self.originals_since_repair >= 4,
+            crate::congestion::RecoveryPreference::Balanced => self.repair_turn,
+        };
+        if repair_turn || !originals {
             for _ in 0..3 {
                 let lane = self.repair_cursor;
                 self.repair_cursor = (lane + 1) % 3;
                 while self.repairs[lane]
                     .front()
-                    .is_some_and(|r| r.deadline <= now)
+                    .is_some_and(|r| r.deadline <= now + rtt)
                 {
                     self.repairs[lane].pop_front();
                 }
                 if let Some(repair) = self.repairs[lane].front() {
                     self.repair_turn = false;
+                    self.originals_since_repair = 0;
+                    self.repairs_since_original = self.repairs_since_original.saturating_add(1);
                     return Some(Work::Repair(*repair));
                 }
             }
@@ -138,6 +158,8 @@ impl MediaQueue {
                     self.quantum = 0;
                 }
                 self.repair_turn = true;
+                self.repairs_since_original = 0;
+                self.originals_since_repair = self.originals_since_repair.saturating_add(1);
                 return Some(Work::Original {
                     lane,
                     id: job.id,
@@ -187,9 +209,9 @@ pub(crate) fn reliable_class(data: &[u8]) -> usize {
 }
 
 /// Fixed-rate senders tolerate coarse runtime wakeups with at most four MTUs of
-/// catch-up credit. CDG keeps its existing 100 us queue-control bound.
-pub(crate) fn pacing_slack(cdg: bool, rate: u64) -> Duration {
-    if cdg {
+/// catch-up credit. GCC keeps its existing 100 us queue-control bound.
+pub(crate) fn pacing_slack(gcc: bool, rate: u64) -> Duration {
+    if gcc {
         Duration::from_micros(100)
     } else {
         Duration::from_secs_f64(4.0 * 1200.0 * 8.0 / rate.max(1) as f64)
@@ -225,6 +247,56 @@ mod tests {
             index: 1,
             deadline,
         }
+    }
+
+    #[test]
+    fn recovery_policy_changes_priority_but_preserves_original_progress() {
+        use crate::congestion::RecoveryPreference;
+        for (preference, first_repair) in
+            [(RecoveryPreference::Arq, 0), (RecoveryPreference::Fec, 4)]
+        {
+            let now = Instant::now();
+            let mut q = MediaQueue::default();
+            q.push(job(Track::Video, 0, 30000)).unwrap();
+            for i in 0..12 {
+                let mut r = repair(Track::Video, now + Duration::from_secs(1));
+                r.index = i;
+                q.repair(r);
+            }
+            let mut seen_originals = 0;
+            let mut seen_repairs = 0;
+            for i in 0..18 {
+                let w = q
+                    .next_with_policy(now, preference, Duration::from_millis(20))
+                    .unwrap();
+                if matches!(w, Work::Repair(_)) {
+                    if seen_repairs == 0 {
+                        assert_eq!(i, first_repair);
+                    }
+                    seen_repairs += 1;
+                } else {
+                    seen_originals += 1;
+                }
+                q.complete(w);
+            }
+            assert!(seen_originals >= 6);
+            assert!(seen_repairs > 0);
+        }
+    }
+    #[test]
+    fn repair_that_cannot_arrive_by_deadline_is_discarded() {
+        let now = Instant::now();
+        let mut q = MediaQueue::default();
+        q.repair(repair(Track::Video, now + Duration::from_millis(40)));
+        assert!(
+            q.next_with_policy(
+                now,
+                crate::congestion::RecoveryPreference::Arq,
+                Duration::from_millis(80)
+            )
+            .is_none()
+        );
+        assert!(q.repairs[0].is_empty());
     }
     #[test]
     fn sustained_audio_and_repairs_cannot_starve_video_or_microphone() {
